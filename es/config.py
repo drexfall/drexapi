@@ -37,6 +37,10 @@ class Settings(BaseSettings):
 	# --- catalogue ingest (local PartsPulse scraper; shared-secret machine channel) ---
 	catalogue_ingest_token: str = ""
 
+	# --- MCP (projects + forms at /mcp) ---
+	# public URL of the MCP endpoint, advertised in OAuth protected-resource metadata
+	mcp_resource_url: str = ""
+
 	# --- carousel render/storage/publish adapters ---
 	# real render = WeasyPrint+pypdfium (needs system libs); off by default so dev
 	# uses the placeholder LocalRenderer.

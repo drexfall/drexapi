@@ -11,6 +11,7 @@ warnings.filterwarnings("ignore", message=r".*validation_alias.*has no effect.*"
 from fastapi import FastAPI  # noqa: E402
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 
+from fastapp.mcp_server import lifespan as mcp_lifespan, mcp_app
 from fastapp.routers import (
     accounts,
     admin,
@@ -24,7 +25,7 @@ from fastapp.routers import (
     scan,
 )
 
-app = FastAPI(title="drexapi", version="1.0.0")
+app = FastAPI(title="drexapi", version="1.0.0", lifespan=mcp_lifespan)
 
 app.add_middleware(
 	CORSMiddleware,
@@ -57,3 +58,8 @@ app.include_router(scan.public)
 @app.get("/health", tags=["meta"])
 def health() -> dict:
 	return {"status": "ok"}
+
+
+# MCP (projects + forms). Must stay last: mounted at the root, it catches every path
+# no route above claimed, which serves /mcp and its OAuth protected-resource metadata.
+app.mount("/", mcp_app)
