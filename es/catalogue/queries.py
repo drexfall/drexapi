@@ -135,13 +135,17 @@ def history(p: dict, days: int) -> dict:
 def sites() -> list[dict]:
 	db = get_db()
 	meta = db.catalogue_meta.find_one({"_id": "meta"}) or {"sites": []}
-	last = db.catalogue_runs.find_one({"status": {"$ne": "running"}}, sort=[("startedAt", -1)])
+	# a run can cover only some stores (`sync quartz`), so take each store's own latest result
+	last: dict[str, dict] = {}
+	for run in db.catalogue_runs.find({"status": {"$ne": "running"}}, {"sites": 1}).sort("startedAt", -1).limit(50):
+		for r in run.get("sites", []):
+			last.setdefault(r["site"], r)
 	counts = {r["_id"]: r["n"] for r in db.catalogue_listings.aggregate([{"$group": {"_id": "$site", "n": {"$sum": 1}}}])}
 	return [
 		{
 			**{k: s.get(k) for k in ("key", "name", "baseUrl", "band", "enabled", "platform")},
 			"listingCount": counts.get(s["key"], 0),
-			"lastResult": next((r for r in (last or {}).get("sites", []) if r["site"] == s["key"]), None),
+			"lastResult": last.get(s["key"]),
 		}
 		for s in meta["sites"]
 	]
