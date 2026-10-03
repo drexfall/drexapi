@@ -34,6 +34,9 @@ class Settings(BaseSettings):
 	# --- carousel ingest (shared-secret machine channel) ---
 	carousel_ingest_token: str = ""
 
+	# --- catalogue ingest (local PartsPulse scraper; shared-secret machine channel) ---
+	catalogue_ingest_token: str = ""
+
 	# --- carousel render/storage/publish adapters ---
 	# real render = WeasyPrint+pypdfium (needs system libs); off by default so dev
 	# uses the placeholder LocalRenderer.

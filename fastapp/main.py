@@ -11,7 +11,18 @@ warnings.filterwarnings("ignore", message=r".*validation_alias.*has no effect.*"
 from fastapi import FastAPI  # noqa: E402
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 
-from fastapp.routers import accounts, admin, carousels, forms, misc, projects, scan
+from fastapp.routers import (
+    accounts,
+    admin,
+    carousels,
+    catalogue,
+    catalogue_ingest,
+    catalogue_projects,
+    forms,
+    misc,
+    projects,
+    scan,
+)
 
 app = FastAPI(title="drexapi", version="1.0.0")
 
@@ -28,6 +39,10 @@ app.include_router(projects.router)
 app.include_router(forms.router)
 app.include_router(scan.crud)
 app.include_router(carousels.router)
+# parts catalogue (PartsPulse)
+app.include_router(catalogue.router)
+app.include_router(catalogue_projects.router)
+app.include_router(catalogue_ingest.router)
 app.include_router(misc.router)
 # accounts / profiles
 app.include_router(accounts.auth_router)
