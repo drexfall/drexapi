@@ -10,7 +10,8 @@ class FormStore(Protocol):
 	def patch(self, fid: str, fields: dict) -> None: ...
 	def delete(self, fid: str) -> None: ...
 	def get(self, fid: str) -> dict | None: ...
-	def list_for(self, owner_id: str, is_admin: bool, limit: int, skip: int) -> list[dict]: ...
+	def list_for(self, owner_id: str, project_ids: list[str], is_admin: bool, limit: int, skip: int) -> list[dict]: ...
+	def list_for_project(self, project_id: str, limit: int, skip: int) -> list[dict]: ...
 	def slug_taken(self, project_id: str | None, slug: str) -> bool: ...
 	def count(self) -> int: ...
 
@@ -39,8 +40,20 @@ class InMemoryFormStore:
 		d = self._docs.get(fid)
 		return dict(d) if d else None
 
-	def list_for(self, owner_id, is_admin, limit, skip):
-		rows = [dict(d) for d in self._docs.values() if is_admin or d["owner_id"] == owner_id]
+	def list_for(self, owner_id, project_ids, is_admin, limit, skip):
+		# personal forms the caller owns + every form in a project they belong to
+		pids = set(project_ids)
+		rows = [
+			dict(d) for d in self._docs.values()
+			if is_admin
+			or (d["project_id"] is None and d["owner_id"] == owner_id)
+			or d["project_id"] in pids
+		]
+		rows.sort(key=lambda d: d["created_at"], reverse=True)
+		return rows[skip : skip + limit]
+
+	def list_for_project(self, project_id, limit, skip):
+		rows = [dict(d) for d in self._docs.values() if d["project_id"] == project_id]
 		rows.sort(key=lambda d: d["created_at"], reverse=True)
 		return rows[skip : skip + limit]
 
@@ -90,9 +103,22 @@ class MongoFormStore:
 	def get(self, fid):
 		return self._coll.find_one({"_id": fid}, {"_id": 0})
 
-	def list_for(self, owner_id, is_admin, limit, skip):
-		q = {} if is_admin else {"owner_id": owner_id}
+	def list_for(self, owner_id, project_ids, is_admin, limit, skip):
+		q = {} if is_admin else {
+			"$or": [
+				{"project_id": None, "owner_id": owner_id},
+				{"project_id": {"$in": list(project_ids)}},
+			]
+		}
 		return list(self._coll.find(q, {"_id": 0}).sort("created_at", -1).skip(skip).limit(limit))
+
+	def list_for_project(self, project_id, limit, skip):
+		return list(
+			self._coll.find({"project_id": project_id}, {"_id": 0})
+			.sort("created_at", -1)
+			.skip(skip)
+			.limit(limit)
+		)
 
 	def slug_taken(self, project_id, slug):
 		return self._coll.count_documents({"project_id": project_id, "slug": slug}, limit=1) > 0

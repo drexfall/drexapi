@@ -20,6 +20,7 @@ class ReadModelStore(Protocol):
 	def delete(self, pid: str) -> None: ...
 	def get(self, pid: str) -> dict | None: ...
 	def list_for_member(self, user_id: str, limit: int, skip: int) -> list[dict]: ...
+	def project_ids_for_member(self, user_id: str) -> list[str]: ...
 	def slug_exists(self, slug: str) -> bool: ...
 	def set_member(self, pid: str, user_id: str, role: str) -> None: ...
 	def remove_member(self, pid: str, user_id: str) -> None: ...
@@ -54,6 +55,13 @@ class InMemoryReadModelStore:
 		]
 		rows.sort(key=lambda d: d["created_at"], reverse=True)
 		return rows[skip : skip + limit]
+
+	def project_ids_for_member(self, user_id: str) -> list[str]:
+		return [
+			pid
+			for pid, d in self._docs.items()
+			if any(m["user_id"] == user_id for m in d.get("members", []))
+		]
 
 	def slug_exists(self, slug: str) -> bool:
 		return any(d["slug"] == slug for d in self._docs.values())
@@ -126,6 +134,9 @@ class MongoReadModelStore:
 			.limit(limit)
 		)
 		return list(cur)
+
+	def project_ids_for_member(self, user_id: str) -> list[str]:
+		return self._coll.distinct("id", {"members.user_id": user_id})
 
 	def slug_exists(self, slug: str) -> bool:
 		return self._coll.count_documents({"slug": slug}, limit=1) > 0
