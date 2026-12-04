@@ -1,13 +1,3 @@
-"""bookd: book subscriptions. Everything under /bookd.
-
-Identity is drexapi's: the same Auth0 token, JIT profile provisioning and
-verified-email rule as every other router. bookd adds a Reader per member
-(plan, unlocks, My List) and keeps reading progress and the catalog in read
-models; see domain/bookd.
-
-Errors keep bookd's shape, {error, message, reason?}, which the app reads.
-Register `bookd_error_handler` and `bookd_validation_handler` on the app.
-"""
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response

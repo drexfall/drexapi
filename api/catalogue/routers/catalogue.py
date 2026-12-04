@@ -1,4 +1,3 @@
-"""Public parts catalogue + the caller's alert notifications + catalogue admin."""
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 from application.catalogue import queries

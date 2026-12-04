@@ -1,14 +1,3 @@
-"""Write model: one Reader per Auth0 `sub`, holding everything bookd decides on.
-
-Plan, monthly unlocks and My List live together because the unlock rule needs
-the plan: one aggregate means one version number, so two taps racing for the
-last unlock conflict on save instead of both succeeding.
-
-Not here on purpose:
-- reading progress: saved every few paragraphs, nothing reads its history, so it
-  is a plain read-model record (see domain/bookd/readmodels/store.py);
-- the catalog: imported text, rarely changes, far too large for events.
-"""
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from eventsourcing.domain import Aggregate, event

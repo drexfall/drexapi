@@ -1,8 +1,3 @@
-"""Builds forms handlers with their infrastructure adapters (composition root).
-
-Plain functions rather than FastAPI dependencies: the MCP server calls the
-route functions directly.
-"""
 from application.forms.commands.create_form.handler import CreateFormHandler
 from application.forms.commands.delete_project_forms.handler import DeleteProjectFormsHandler
 from application.forms.commands.set_form_active.handler import SetFormActiveHandler

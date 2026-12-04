@@ -1,8 +1,3 @@
-"""Accounts application + projection + system + JIT provisioning.
-
-Combines command side, read-model projection and runner wiring for the
-UserProfile aggregate (kept in one module to limit churn across the migration).
-"""
 from datetime import datetime, timezone
 from functools import lru_cache
 from uuid import UUID

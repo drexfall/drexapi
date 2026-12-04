@@ -1,11 +1,3 @@
-"""bookd media: narration audio in a private Cloudflare R2 bucket, covers on ImageKit.
-
-Track docs store `r2:<key>` once `python -m application.bookd.media_sync` has
-copied a recording; the API turns that into a presigned GET URL only for
-members whose plan includes narration. R2 speaks the S3 API, so requests are
-signed with AWS Signature V4 (query-string form), written out here instead of
-pulling in boto3 for three calls.
-"""
 import hashlib
 import hmac
 from datetime import datetime, timezone

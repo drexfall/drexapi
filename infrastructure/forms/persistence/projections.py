@@ -1,7 +1,3 @@
-"""Read side — projects Form / FormSubmission events into the form and submission stores.
-
-A ProcessApplication follower of the Forms event store (see repository.py).
-"""
 from eventsourcing.dispatch import singledispatchmethod
 from eventsourcing.system import ProcessApplication
 

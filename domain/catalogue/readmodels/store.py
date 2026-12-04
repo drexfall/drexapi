@@ -1,17 +1,3 @@
-"""Read-model contracts for the parts catalogue.
-
-Two kinds of store:
-
-- Scraped data (products, listings, price points, runs, store/category meta) is
-  pushed by the local scraper and written straight through CatalogueStore. It
-  keeps the scraper's camelCase field names.
-- Per-project state (BOMs, alerts, project stores) is projected from events
-  into BomStore / AlertStore / ProjectStoresStore, snake_case like the rest of
-  drexapi.
-
-Every doc returned carries its key as "id". Infrastructure adapters (Mongo)
-live in infrastructure/persistence/catalogue.py.
-"""
 from datetime import datetime
 from typing import Protocol
 

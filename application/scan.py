@@ -1,4 +1,3 @@
-"""Scan application + projection + system."""
 from datetime import datetime, timezone
 from functools import lru_cache
 from uuid import UUID

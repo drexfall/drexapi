@@ -1,12 +1,3 @@
-"""Side-effecting workers + ports for the carousel pipeline.
-
-Rendering (slow, external: WeasyPrint + ImageKit) and publishing (Meta Graph
-API) are kept OUT of aggregates and projections. They run here as workers that
-perform the effect and then feed the result back as events via the application.
-
-Ports are injectable so tests use fakes and never touch WeasyPrint/ImageKit/Meta.
-The production adapters live in infrastructure/carousels/adapters.py (RealRenderer / RealPublisher).
-"""
 from datetime import datetime, timezone
 from typing import Protocol
 from uuid import UUID

@@ -1,4 +1,3 @@
-"""Value objects for forms."""
 from typing import NotRequired, TypedDict
 
 from domain.forms.enums import FieldType

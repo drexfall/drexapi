@@ -1,7 +1,3 @@
-"""Per-project catalogue state: BOMs, price alerts, and which stores the project buys from.
-
-Roles: viewers read BOMs and keep their own alerts; editors change BOMs and the store list.
-"""
 import csv
 import io
 from uuid import UUID

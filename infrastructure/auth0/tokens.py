@@ -1,9 +1,3 @@
-"""Auth0 bearer-token validation (JWKS / RS256, with /userinfo fallback).
-
-Framework-free: the FastAPI dependencies that wrap verify_token and JIT-provision
-the UserProfile live in api/deps.py.
-"""
-
 import hashlib
 import logging
 import threading

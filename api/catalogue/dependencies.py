@@ -1,4 +1,3 @@
-"""Catalogue gates: the store must be reachable; the scraper's ingest channel needs its token."""
 import hmac
 
 from fastapi import Depends, Header, HTTPException, status

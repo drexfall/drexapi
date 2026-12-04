@@ -1,4 +1,3 @@
-"""Application service for carousels — command side."""
 from uuid import UUID, uuid4
 
 from eventsourcing.application import Application

@@ -1,5 +1,3 @@
-"""bookd request/response shapes. camelCase on the wire, matching the app's
-packages/shared/src/api.ts, so the app can generate its types from /openapi.json."""
 from api.bookd.schemas.api_error import ApiError
 from api.bookd.schemas.book_card import BookCard
 from api.bookd.schemas.book_detail import BookDetail

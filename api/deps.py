@@ -1,9 +1,3 @@
-"""FastAPI auth dependencies.
-
-require_principal / require_admin reject with 401/403; optional_principal returns
-None instead, for endpoints that work anonymously but enrich behaviour when
-authenticated (e.g. public form submit attributing the submitter).
-"""
 from fastapi import Depends, Header, HTTPException, status
 
 from infrastructure.auth0.tokens import Auth0Error, Principal, verify_token

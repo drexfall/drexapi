@@ -1,10 +1,3 @@
-"""Write model — the Carousel aggregate.
-
-Mirrors legacy carousels.models.Carousel + Slide and its status machine:
-pending -> ready -> approved -> published (or failed). Render results and the
-publish outcome arrive as events fed back by out-of-band workers (pipeline.py),
-so the aggregate stays the single source of truth and projections stay pure.
-"""
 from eventsourcing.domain import Aggregate, event
 
 

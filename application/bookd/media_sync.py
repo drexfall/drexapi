@@ -1,14 +1,3 @@
-"""Copies bookd covers to ImageKit and narration audio to Cloudflare R2, then
-points the catalog at the copies. Safe to re-run: finished items are skipped,
-so an interrupted run picks up where it stopped.
-
-	python -m application.bookd.media_sync                  everything
-	python -m application.bookd.media_sync --covers         covers only
-	python -m application.bookd.media_sync --audio dracula  one book's narration
-
-Run it again after the seed, which resets the URLs to the sources.
-Covers need IMAGEKIT_PRIVATE + IMAGEKIT_URL_ENDPOINT; audio needs the R2_* settings.
-"""
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from threading import Lock

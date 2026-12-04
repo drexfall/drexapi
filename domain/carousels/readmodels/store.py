@@ -1,6 +1,3 @@
-"""Read-model contract for carousels.
-
-Infrastructure adapters (in-memory, Mongo) live in infrastructure/persistence/carousels.py."""
 from typing import Protocol
 
 

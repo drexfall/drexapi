@@ -1,17 +1,3 @@
-"""Applying what the local scraper pushes, and what it should do next.
-
-Contract (all writes idempotent, so a failed push can simply be resent):
-
-  POST /ingest/catalogue/batch   products / listings / pricePoints upserted by id,
-                                 then tombstones: product deleted, and when `into`
-                                 is set, BOM lines and alerts move to that product.
-  POST /ingest/catalogue/runs    sync run report, upserted by id. `meta` replaces
-                                 the store and category lists. A finished run
-                                 (status != running) triggers alert evaluation.
-  GET  /ingest/catalogue/tasks   search terms worth syncing + queued admin tasks
-                                 (sync now, detach listing).
-  POST /ingest/catalogue/tasks/ack
-"""
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 

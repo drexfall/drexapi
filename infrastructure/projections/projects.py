@@ -1,10 +1,3 @@
-"""Read side — projects Project events into the read-model store.
-
-A ProcessApplication follower: for each event it reacts and writes the query
-doc. Wired into a System with the Projects app in application/projects/system.py; writes through the
-domain.projects.readmodels.store contract.
-"""
-
 from eventsourcing.dispatch import singledispatchmethod
 from eventsourcing.system import ProcessApplication
 

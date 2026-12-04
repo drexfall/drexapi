@@ -1,8 +1,3 @@
-"""Ports for forms: the write-side repository and the read-model stores.
-
-The event-sourced repository and the store adapters live in
-infrastructure/forms/persistence/.
-"""
 from typing import Protocol
 from uuid import UUID
 

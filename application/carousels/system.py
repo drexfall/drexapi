@@ -1,10 +1,3 @@
-"""System wiring for carousels: write app + projection.
-
-Same in-process SingleThreadedRunner story as application/projects/system.py. The render worker
-(pipeline.run_render) is invoked out-of-band (Celery in prod, inline in tests)
-and issues commands through this same Carousels instance, so its result events
-flow through the projection too.
-"""
 from functools import lru_cache
 
 from eventsourcing.system import SingleThreadedRunner, System

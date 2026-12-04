@@ -1,4 +1,3 @@
-"""Read queries behind the public catalogue API (search, product page, history)."""
 from datetime import datetime, timedelta, timezone
 
 from infrastructure.persistence.catalogue import get_catalogue_store

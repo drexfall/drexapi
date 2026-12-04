@@ -1,7 +1,3 @@
-"""Write model — Form (definition, versioned) + FormSubmission aggregates.
-
-A Form is a child of a Project: it always carries project_id and is deleted
-when its project is deleted."""
 import re
 
 from eventsourcing.domain import Aggregate, event

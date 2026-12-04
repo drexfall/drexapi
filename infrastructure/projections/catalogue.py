@@ -1,8 +1,3 @@
-"""Read side — projects Bom / Alert / ProjectStores events into the catalogue read models.
-
-Wired into a System with the Catalogue app in application/catalogue/service.py;
-writes through the domain.catalogue.readmodels.store contracts.
-"""
 from eventsourcing.dispatch import singledispatchmethod
 from eventsourcing.system import ProcessApplication
 

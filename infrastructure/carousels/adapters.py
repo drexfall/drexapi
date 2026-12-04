@@ -1,13 +1,3 @@
-"""Production adapters for the carousel pipeline ports.
-
-De-Djangoed from the former carousels/storage.py + carousels/publish.py. Rendering
-runs via infrastructure/carousels/renderer.py (a de-Djangoed copy of the old renderer):
-pure Jinja2 -> WeasyPrint -> pypdfium, no Django.
-
-Selected by env via default_renderer()/default_publisher():
-  - CAROUSEL_REAL_RENDER=true              -> RealRenderer (else LocalRenderer)
-  - META_ACCESS_TOKEN + META_IG_USER_ID    -> RealPublisher (else FakePublisher)
-"""
 import base64
 import logging
 import time

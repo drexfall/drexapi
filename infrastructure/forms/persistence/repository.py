@@ -1,9 +1,3 @@
-"""Event-sourced FormRepository (domain/forms/interface.py).
-
-Command handlers call the domain, which records pending events on the
-aggregate; save() stores those events and the in-process runner hands them to
-FormReadModel straight away, so reads after a write are consistent.
-"""
 from functools import lru_cache
 from uuid import UUID
 

@@ -1,9 +1,3 @@
-"""Where bookd's catalog comes from.
-
-Text and covers: Standard Ebooks (CC0), read straight from their GitHub repos:
-  content.opf gives the reading order, each bodymatter XHTML file becomes one chapter.
-Narration: LibriVox (public-domain recordings hosted on archive.org).
-"""
 import html
 import re
 import time

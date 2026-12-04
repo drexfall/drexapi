@@ -1,10 +1,3 @@
-"""bookd application (command side) + system wiring.
-
-Every command loads the member's Reader, creating it on first use, and saves it.
-Two requests changing the same Reader at once (two taps on Unlock) make the
-second save fail with a version conflict; `_retry` reloads and runs it again,
-so the aggregate's rules see the first change.
-"""
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from typing import Callable, Protocol, TypeVar

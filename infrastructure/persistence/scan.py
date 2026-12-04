@@ -1,4 +1,3 @@
-"""Read model for scan codes (id-keyed; code_id + owner indexed)."""
 from functools import lru_cache
 
 from domain.scan.readmodels.store import ScanStore

@@ -1,11 +1,3 @@
-"""Mongo adapters for the catalogue read-model contracts (domain/catalogue/readmodels/store.py).
-
-Dates are BSON datetimes (use a tz_aware client).
-
-Unlike the other modules there is no in-memory fallback: search relies on
-Mongo text indexes and aggregations. Without MONGODB_URI the catalogue routes
-answer 503. Tests point `set_db()` at a throwaway local database.
-"""
 import re
 import threading
 from datetime import datetime

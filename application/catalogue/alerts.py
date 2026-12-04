@@ -1,4 +1,3 @@
-"""Alert evaluation, run after each pushed sync."""
 from datetime import datetime, timezone
 from uuid import UUID, uuid4
 

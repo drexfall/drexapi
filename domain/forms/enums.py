@@ -1,4 +1,3 @@
-"""Enumerations for forms."""
 from enum import StrEnum
 
 

@@ -1,7 +1,3 @@
-"""Render carousel slides to PNG via Jinja2 -> WeasyPrint(PDF) -> pypdfium2(PNG).
-
-Public entrypoint: render_slide_png(slide_payload, ctx) -> bytes (PNG).
-"""
 import io
 import logging
 from pathlib import Path

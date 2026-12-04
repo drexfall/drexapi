@@ -1,5 +1,3 @@
-"""Platform-admin endpoints (replaces administration app). Gated by require_admin."""
-
 import logging
 from datetime import datetime, timezone
 

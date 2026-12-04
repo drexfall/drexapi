@@ -1,5 +1,3 @@
-"""Read models for accounts: profiles (id-keyed; sub/username indexed) + append-only audit."""
-
 from functools import lru_cache
 
 from domain.accounts.readmodels.store import ProfileStore, AuditStore

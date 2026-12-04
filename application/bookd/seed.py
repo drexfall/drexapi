@@ -1,11 +1,3 @@
-"""Fills the bookd catalog with public-domain books (needs MONGODB_URI).
-
-	python -m application.bookd.seed               all books (about 2 minutes)
-	python -m application.bookd.seed dracula emma  only these slugs
-
-Re-running replaces each book's chapters and tracks, keyed by slug, and resets
-cover and audio URLs to their sources: run media_sync again afterwards.
-"""
 import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone

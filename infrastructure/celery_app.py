@@ -1,11 +1,3 @@
-"""Standalone Celery app (replaces drexfall/celery.py — no Django).
-
-Configured from infrastructure.config.Settings. Today carousel render runs via FastAPI
-BackgroundTasks; this app is the home for that work when moved to a real
-worker. Example task included.
-
-Run a worker:  celery -A infrastructure.celery_app:app worker -l info
-"""
 from celery import Celery
 
 from infrastructure.config import get_settings

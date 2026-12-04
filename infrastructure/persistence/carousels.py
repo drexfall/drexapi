@@ -1,5 +1,3 @@
-"""Read-model store for carousels. Swappable: Mongo when configured, else
-in-memory. Forced to in-memory in tests via set_carousel_store()."""
 from functools import lru_cache
 
 from domain.carousels.readmodels.store import CarouselStore

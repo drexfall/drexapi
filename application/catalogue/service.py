@@ -1,6 +1,3 @@
-"""Catalogue application (BOM / Alert / ProjectStores commands) + system.
-
-The projection lives in infrastructure/projections/catalogue.py."""
 from datetime import datetime, timezone
 from functools import lru_cache
 from uuid import UUID, uuid4

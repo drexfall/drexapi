@@ -1,4 +1,3 @@
-"""Projected form submission, append-only."""
 from typing import TypedDict
 
 

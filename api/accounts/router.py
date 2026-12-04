@@ -1,4 +1,3 @@
-"""Auth/account/profile endpoints (replaces accounts.urls_auth/urls_account + core profiles)."""
 from datetime import datetime, timezone
 import logging
 

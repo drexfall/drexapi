@@ -1,4 +1,3 @@
-"""Projected form definition, one doc per form."""
 from typing import TypedDict
 
 from domain.forms.records import FormField

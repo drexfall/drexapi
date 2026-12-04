@@ -1,6 +1,3 @@
-"""Schema-driven validation for form submissions. De-DRF'd: raises
-FormValidationError (payload is a str or per-field dict) instead of DRF's
-serializers.ValidationError."""
 from typing import Any
 
 from domain.forms.enums import FieldType

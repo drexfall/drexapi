@@ -1,8 +1,3 @@
-"""Write model — UserProfile aggregate (replaces Django User + accounts.Profile).
-
-Identity is the Auth0 `sub`. Provisioning is JIT on first authenticated request.
-sub->id and username uniqueness are served by the profile read model.
-"""
 import re
 
 from eventsourcing.domain import Aggregate, event

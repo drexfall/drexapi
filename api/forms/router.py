@@ -1,7 +1,3 @@
-"""Form definitions + submissions (replaces forms.views.FormDefinitionViewSet).
-
-Every form belongs to a project; access follows the caller's project role."""
-
 import logging
 from pathlib import PurePosixPath
 from uuid import UUID, uuid4

@@ -1,4 +1,3 @@
-"""Project membership gating, shared by every project-scoped router and the MCP tools."""
 from dataclasses import dataclass
 from uuid import UUID
 

@@ -1,6 +1,3 @@
-"""Read-model contract for projects (one doc per project, members embedded).
-
-Infrastructure adapters (in-memory, Mongo) live in infrastructure/persistence/projects.py."""
 from typing import Protocol
 
 

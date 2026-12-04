@@ -1,9 +1,3 @@
-"""Write model — the Project aggregate.
-
-Mirrors the legacy `projects.models.Project` fields and status machine, but
-state lives only as a sequence of events. No ORM rows; aggregate is rebuilt by
-replaying events. Read-side queries are served by projections (see infrastructure/projections/projects.py).
-"""
 import re
 
 from eventsourcing.domain import Aggregate, event

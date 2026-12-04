@@ -1,9 +1,3 @@
-"""bookd plans and the rules that decide what each one can open.
-
-The bookd app keeps a copy of this table (packages/shared/src/tiers.ts) to show
-prices, perks and lock icons. This module is the one the API enforces; change
-both together, or have the app read GET /bookd/plans instead.
-"""
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from typing import Literal

@@ -1,6 +1,3 @@
-"""Catalogue request bodies. The catalogue speaks camelCase on the wire (the
-scraper's and PartsPulse UI's field names); fields are snake_case here with
-camelCase aliases, and docs are stored by alias."""
 from api.catalogue.schemas.alert_create import AlertCreate
 from api.catalogue.schemas.alert_patch import AlertPatch
 from api.catalogue.schemas.bom_item_write import BomItemWrite

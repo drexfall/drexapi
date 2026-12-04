@@ -1,10 +1,3 @@
-"""Event-store topic compatibility.
-
-eventsourcing records each event's class as a topic ("module:Class.Event").
-Aggregates used to live under es.*, then in flat domain.<context> modules;
-events stored back then still carry those topics, so map the old modules onto
-the current domain.<context>.aggregate modules before any replay.
-"""
 import importlib
 
 from eventsourcing.utils import register_topic

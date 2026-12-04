@@ -1,4 +1,3 @@
-"""Price lookups over the pushed listings: current best offer, alert conditions, BOM costing."""
 from infrastructure.persistence.catalogue import get_catalogue_store
 
 

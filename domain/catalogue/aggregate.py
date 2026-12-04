@@ -1,9 +1,3 @@
-"""Write model — per-project BOMs, price alerts and store selection.
-
-Product ids are the scraper's ids (24-hex strings). They can change when the
-scraper regroups listings; ingest replays those changes as ProductRemapped
-events so BOM lines and alerts follow their part.
-"""
 from uuid import NAMESPACE_URL, uuid5
 
 from eventsourcing.domain import Aggregate, event

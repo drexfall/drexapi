@@ -1,9 +1,3 @@
-"""Read-model adapters for bookd (contracts: domain/bookd/readmodels/store.py).
-
-Mongo when MONGODB_URI is set, in-memory otherwise. The in-memory catalog only
-lives as long as the process, so `python -m application.bookd.seed` refuses to
-run without Mongo; tests fill it through set_stores().
-"""
 import re
 from datetime import datetime, timezone
 from functools import lru_cache

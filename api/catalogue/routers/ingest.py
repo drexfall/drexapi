@@ -1,4 +1,3 @@
-"""Machine channel for the local PartsPulse scraper (see application/catalogue/ingest.py for the contract)."""
 from fastapi import APIRouter, Depends
 
 from application.catalogue import ingest

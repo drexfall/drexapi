@@ -1,8 +1,3 @@
-"""drexapi — event-sourced FastAPI application.
-
-ASGI entrypoint: `uvicorn api.main:app`.
-"""
-
 from fastapi import FastAPI
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError

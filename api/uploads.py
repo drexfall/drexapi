@@ -1,4 +1,3 @@
-"""Bounded reads for multipart uploads."""
 from fastapi import HTTPException, UploadFile
 
 MB = 1024 * 1024

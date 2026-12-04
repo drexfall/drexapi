@@ -1,8 +1,3 @@
-"""Read side — projects Carousel events into the carousel read model.
-
-Pure + idempotent: no rendering/publishing side-effects here (those run in
-pipeline.py workers and feed back as events). This only shapes query docs.
-"""
 from eventsourcing.dispatch import singledispatchmethod
 from eventsourcing.system import ProcessApplication
 

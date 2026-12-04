@@ -1,6 +1,3 @@
-"""Read-model contract for scan codes (id-keyed; code_id + owner indexed).
-
-Infrastructure adapters (in-memory, Mongo) live in infrastructure/persistence/scan.py."""
 from typing import Protocol
 
 

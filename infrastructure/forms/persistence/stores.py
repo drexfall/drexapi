@@ -1,7 +1,3 @@
-"""Read-model store adapters for forms (definitions) + form_submissions.
-
-Implement the FormStore / SubmissionStore ports in domain/forms/interface.py.
-Mongo when configured, in-memory otherwise."""
 from functools import lru_cache
 
 from domain.forms.interface import FormStore, SubmissionStore

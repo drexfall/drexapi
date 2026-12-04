@@ -1,13 +1,3 @@
-"""Read-model contracts for bookd. Adapters (in-memory, Mongo) live in
-infrastructure/persistence/bookd.py.
-
-- ReaderStore: projected from Reader events, one doc per member.
-- CatalogStore: written straight by the importer (application/bookd/seed.py).
-  Book docs carry the chapter list without text; chapter text is stored per chapter.
-- ProgressStore: plain upserts from the app, no events.
-
-Book docs are keyed by slug. Every doc returned is a plain dict without Mongo's _id.
-"""
 from typing import Protocol
 
 

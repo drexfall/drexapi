@@ -1,6 +1,3 @@
-"""Read-model contracts for accounts: profiles (id-keyed; sub/username indexed) + append-only audit.
-
-Infrastructure adapters (in-memory, Mongo) live in infrastructure/persistence/accounts.py."""
 from typing import Protocol
 
 

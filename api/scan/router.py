@@ -1,8 +1,3 @@
-"""Scan codes: owner CRUD (/scan-codes) + public resolver (/scan/{code_id}).
-
-Note: legacy mounted management CRUD and the public resolver both under /scan,
-which collide. Disambiguated here: management at /scan-codes, resolver at /scan.
-"""
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status

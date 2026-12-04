@@ -1,13 +1,3 @@
-"""Read-model store for projections + queries.
-
-Swappable backend: Mongo when configured, in-memory otherwise. Tests/smoke
-call `set_read_store()` to force in-memory and never touch a live cluster.
-
-Read docs are eventually consistent with the event log. With the in-process
-SingleThreadedRunner (application/projects/system.py) updates are synchronous, so reads after a
-write are consistent within the process. Re-delivery is safe: all writes are
-idempotent upserts keyed by project id.
-"""
 from functools import lru_cache
 
 from domain.projects.readmodels.store import ReadModelStore

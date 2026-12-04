@@ -1,4 +1,3 @@
-"""Write model — ScanCode aggregate (short-code -> URL redirect, hit-counted)."""
 import secrets
 
 from eventsourcing.domain import Aggregate, event

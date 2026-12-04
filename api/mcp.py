@@ -1,10 +1,3 @@
-"""MCP server for projects and forms (streamable HTTP at /mcp).
-
-Clients sign in with the same Auth0 tenant and API as the REST API; the server
-advertises Auth0 through OAuth protected-resource metadata. Tools call the REST
-route handlers directly, so roles and visibility rules are exactly the REST ones.
-"""
-
 import contextlib
 from typing import Any, Literal
 from urllib.parse import urlsplit

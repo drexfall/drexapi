@@ -1,9 +1,3 @@
-"""Read side: projects Reader events into one bookd_readers doc per member.
-
-Wired into a System with the Bookd app in application/bookd/service.py. Each
-handler applies its event to the stored doc and is idempotent, so a
-re-delivered event changes nothing.
-"""
 from eventsourcing.dispatch import singledispatchmethod
 from eventsourcing.system import ProcessApplication
 

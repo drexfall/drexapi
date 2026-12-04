@@ -1,4 +1,3 @@
-"""Application service — the command side. Wraps the event store + repository."""
 from uuid import UUID
 
 from eventsourcing.application import Application
