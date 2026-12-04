@@ -4,7 +4,7 @@ from uuid import UUID
 from eventsourcing.application import Application
 
 from infrastructure.persistence import projects as readmodel
-from domain.projects.aggregate import ROLE_RANK, Project, slugify
+from domain.projects.aggregate import ADMIN, ROLE_RANK, Project, slugify
 
 
 class ProjectNotFound(Exception):
@@ -61,6 +61,8 @@ class Projects(Application):
 		if role not in ROLE_RANK:
 			raise CommandError(f"unknown role: {role}")
 		project = self.get(pid)
+		if user_id == project.owner_id and role != ADMIN:
+			raise CommandError("cannot change the project owner's role")
 		project.set_member(user_id, role)
 		self.save(project)
 		return project
