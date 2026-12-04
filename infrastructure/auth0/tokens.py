@@ -75,7 +75,6 @@ def _userinfo(token: str, settings: Settings) -> dict[str, Any]:
             headers={"Authorization": f"Bearer {token}"},
             timeout=5,
         )
-        print(resp.json(), resp.status_code)
     except requests.RequestException as exc:
         raise Auth0Error(f"userinfo unreachable: {exc}") from exc
     if resp.status_code != 200:
@@ -85,7 +84,6 @@ def _userinfo(token: str, settings: Settings) -> dict[str, Any]:
 
 def _claims_from_userinfo(token: str, settings: Settings) -> Principal:
     info = _userinfo(token, settings)
-    print(info)
     sub = info.get("sub")
     if not sub:
         raise Auth0Error("userinfo missing sub")

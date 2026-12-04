@@ -62,7 +62,6 @@ class MongoProfileStore:
         from pymongo import ASCENDING, MongoClient
         from pymongo.server_api import ServerApi
 
-        print(settings.mongo_uri, settings.mongo_db)
         self._coll = MongoClient(settings.mongo_uri, server_api=ServerApi("1"))[
             settings.mongo_db
         ]["profiles"]
