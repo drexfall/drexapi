@@ -28,6 +28,9 @@ class Settings(BaseSettings):
     # bound to this API, so any app on the tenant could call it with them.
     auth0_allow_userinfo_tokens: bool = False
 
+    # --- CORS: comma-separated browser origins allowed to call the API, or * ---
+    cors_origins: str = "*"
+
     # --- carousel ingest (shared-secret machine channel) ---
     carousel_ingest_token: str = ""
 
@@ -68,6 +71,9 @@ class Settings(BaseSettings):
         default="", validation_alias=AliasChoices("MONGO_URI", "MONGODB_URI")
     )
     mongo_db: str = "drexapi_projects"
+
+    def cors_origin_list(self) -> list[str]:
+        return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
 
     def es_env(self) -> dict[str, str]:
         """Translate settings into the env dict eventsourcing.Application expects."""

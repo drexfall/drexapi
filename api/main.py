@@ -89,8 +89,9 @@ async def favicon():
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=get_settings().cors_origin_list(),
+    # auth is a bearer header, never a cookie: browsers need not send credentials
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
