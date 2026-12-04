@@ -16,7 +16,7 @@ from application.carousels.pipeline import (
 from infrastructure.persistence.carousels import get_carousel_store
 from application.carousels.system import get_carousels_app
 from infrastructure.config import Settings, get_settings
-from api.deps import Principal, require_principal
+from api.deps import Principal, require_admin
 from api.carousels.schemas import (
 	CarouselDetail,
 	CarouselListItem,
@@ -80,7 +80,7 @@ def ingest(payload: IngestPayload, bg: BackgroundTasks, app: Carousels = Depends
 
 @router.get("/carousels", response_model=list[CarouselListItem])
 def list_carousels(
-	principal: Principal = Depends(require_principal),
+	principal: Principal = Depends(require_admin),
 	status_filter: str | None = Query(default=None, alias="status"),
 	limit: int = Query(default=50, ge=1, le=500),
 	skip: int = Query(default=0, ge=0),
@@ -89,7 +89,7 @@ def list_carousels(
 
 
 @router.get("/carousels/{cid}", response_model=CarouselDetail)
-def get_carousel(cid: UUID, principal: Principal = Depends(require_principal)):
+def get_carousel(cid: UUID, principal: Principal = Depends(require_admin)):
 	doc = get_carousel_store().get(str(cid))
 	if doc is None:
 		raise HTTPException(status.HTTP_404_NOT_FOUND, "Carousel not found")
@@ -98,7 +98,7 @@ def get_carousel(cid: UUID, principal: Principal = Depends(require_principal)):
 
 @router.post("/carousels/{cid}/approve", response_model=CarouselDetail)
 def approve_carousel(
-	cid: UUID, principal: Principal = Depends(require_principal), app: Carousels = Depends(_app)
+	cid: UUID, principal: Principal = Depends(require_admin), app: Carousels = Depends(_app)
 ):
 	try:
 		app.approve(cid)
@@ -113,7 +113,7 @@ def approve_carousel(
 def publish(
 	cid: UUID,
 	body: PublishRequest,
-	principal: Principal = Depends(require_principal),
+	principal: Principal = Depends(require_admin),
 	app: Carousels = Depends(_app),
 ):
 	try:
