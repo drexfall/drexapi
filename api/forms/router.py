@@ -2,7 +2,8 @@
 
 Every form belongs to a project; access follows the caller's project role."""
 
-from uuid import UUID
+from pathlib import PurePosixPath
+from uuid import UUID, uuid4
 
 from fastapi import (
     APIRouter,
@@ -37,6 +38,8 @@ from infrastructure.config import get_settings
 from infrastructure.persistence import projects as readmodel
 
 router = APIRouter(prefix="/forms", tags=["forms"])
+
+_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 
 
 def _check_project(project_id: str, principal: Principal, minimum: str) -> None:
@@ -189,10 +192,17 @@ async def upload_image(
 ):
     if not file or not file.filename:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "file required")
+    # never trust the client's filename: keep only an allowlisted extension
+    ext = PurePosixPath(file.filename.replace("\\", "/")).suffix.lower()
+    if ext not in _IMAGE_EXTENSIONS:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            f"Unsupported image type. Allowed: {', '.join(sorted(_IMAGE_EXTENSIONS))}",
+        )
     data = await file.read()
     try:
         url, fid = ImageKitStorage(get_settings()).upload(
-            data, filename=file.filename, folder="/uploads"
+            data, filename=f"{uuid4().hex}{ext}", folder="/uploads"
         )
     except Exception as exc:
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc))

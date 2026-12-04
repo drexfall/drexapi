@@ -44,23 +44,30 @@ class ImageKitStorage:
 		self._media_url = settings.media_url
 
 	def upload(self, png: bytes, *, filename: str, folder: str = "/carousels") -> tuple[str, str]:
-		if self._ik is not None:
-			try:
-				res = self._ik.upload_file(
-					file=base64.b64encode(png).decode(),
-					file_name=filename,
-					options={"folder": folder, "use_unique_file_name": True},
-				)
-				url = getattr(res, "url", None) or res["url"]
-				fid = getattr(res, "file_id", None) or res.get("file_id", "")
-				return url, fid
-			except Exception:
-				log.exception("imagekit upload failed, falling back to local media")
+		# A bare name only: no directories, no absolute paths, no "..".
+		name = Path(filename).name
+		if name in ("", ".", "..") or name != filename:
+			raise ValueError(f"unsafe filename: {filename!r}")
 
-		out_dir = self._media_root / folder.strip("/")
+		if self._ik is not None:
+			# Configured ImageKit failing is an error, not a cue to write to local disk.
+			res = self._ik.upload_file(
+				file=base64.b64encode(png).decode(),
+				file_name=name,
+				options={"folder": folder, "use_unique_file_name": True},
+			)
+			url = getattr(res, "url", None) or res["url"]
+			fid = getattr(res, "file_id", None) or res.get("file_id", "")
+			return url, fid
+
+		root = self._media_root.resolve()
+		out_dir = (root / folder.strip("/")).resolve()
+		target = (out_dir / name).resolve()
+		if not target.is_relative_to(root):
+			raise ValueError(f"path escapes media root: {folder!r}/{filename!r}")
 		out_dir.mkdir(parents=True, exist_ok=True)
-		(out_dir / filename).write_bytes(png)
-		return f"{self._media_url}{folder.strip('/')}/{filename}", ""
+		target.write_bytes(png)
+		return f"{self._media_url}{folder.strip('/')}/{name}", ""
 
 
 # --- renderer (Jinja2 -> WeasyPrint -> pypdfium PNG, then upload) ---
