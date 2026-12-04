@@ -16,6 +16,7 @@ from fastapi import (
 )
 
 from api.deps import Principal, optional_principal, require_principal
+from api.uploads import MB, read_limited
 from api.forms import dependencies as handlers
 from api.forms.schemas.create import FormCreate
 from api.forms.schemas.patch import FormPatch
@@ -40,6 +41,7 @@ from infrastructure.persistence import projects as readmodel
 router = APIRouter(prefix="/forms", tags=["forms"])
 
 _IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
+MAX_IMAGE_BYTES = 10 * MB
 
 
 def _check_project(project_id: str, principal: Principal, minimum: str) -> None:
@@ -199,7 +201,7 @@ async def upload_image(
             status.HTTP_400_BAD_REQUEST,
             f"Unsupported image type. Allowed: {', '.join(sorted(_IMAGE_EXTENSIONS))}",
         )
-    data = await file.read()
+    data = await read_limited(file, MAX_IMAGE_BYTES)
     try:
         url, fid = ImageKitStorage(get_settings()).upload(
             data, filename=f"{uuid4().hex}{ext}", folder="/uploads"
