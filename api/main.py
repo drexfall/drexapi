@@ -24,6 +24,7 @@ from api.mcp import mcp_app
 from api.parser import router as parser
 from api.projects import router as projects
 from api.scan import router as scan
+from infrastructure.config import get_settings
 
 app = FastAPI(
     title="drexapi",
@@ -55,6 +56,10 @@ def custom_openapi():
                         "profile": "Profile",
                         "email": "Email",
                         "read:project": "Read projects",
+                    },
+                    # Auth0 binds the token to this API only when asked for its audience
+                    "x-scalar-security-query": {
+                        "audience": get_settings().auth0_audience
                     },
                 }
             },

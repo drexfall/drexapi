@@ -132,8 +132,14 @@ def verify_token(token: str, settings: Settings) -> Principal:
     if not token:
         raise Auth0Error("Empty token")
 
-    # JWE access tokens (5 parts) are encrypted with Auth0 keys — validate via /userinfo
+    # JWE access tokens (5 parts) are what Auth0 issues when the client asks for no
+    # audience. /userinfo accepts any of them for the tenant, so they carry no proof
+    # the token was meant for this API: refuse them unless explicitly allowed.
     if token.count(".") == 4:
+        if not settings.auth0_allow_userinfo_tokens:
+            raise Auth0Error(
+                "Token was not issued for this API; request it with the API audience"
+            )
         return _claims_from_userinfo(token, settings)
 
     try:

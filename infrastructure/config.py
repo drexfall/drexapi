@@ -24,6 +24,9 @@ class Settings(BaseSettings):
     auth0_client_id: str = ""
     auth0_mgmt_client_id: str = ""
     auth0_mgmt_client_secret: str = ""
+    # Accept audience-less (JWE) tokens by asking /userinfo. Off: such tokens are not
+    # bound to this API, so any app on the tenant could call it with them.
+    auth0_allow_userinfo_tokens: bool = False
 
     # --- carousel ingest (shared-secret machine channel) ---
     carousel_ingest_token: str = ""
