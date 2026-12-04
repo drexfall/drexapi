@@ -167,12 +167,10 @@ def submit(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Form not found")
     if not doc["is_public"] and principal is None:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Authentication required")
-    xff = request.headers.get("x-forwarded-for")
-    ip = (
-        xff.split(",")[0].strip()
-        if xff
-        else (request.client.host if request.client else None)
-    )
+    # The left-most X-Forwarded-For entry is whatever the client typed. Uvicorn's
+    # proxy-headers support rewrites request.client from trusted proxies only
+    # (FORWARDED_ALLOW_IPS), so use that.
+    ip = request.client.host if request.client else None
     try:
         sid = handlers.submit_form()(
             SubmitForm(
