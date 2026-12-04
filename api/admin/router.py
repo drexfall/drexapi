@@ -2,7 +2,6 @@
 
 import logging
 from datetime import datetime, timezone
-from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
@@ -10,7 +9,7 @@ from application.accounts import get_accounts_app
 from infrastructure.auth0.management import Auth0MgmtError, delete_user
 from infrastructure.persistence.accounts import get_audit_store, get_profile_store
 from infrastructure.forms.persistence.stores import get_form_store, get_submission_store
-from application.projects.service import ProjectNotFound
+from application.projects.service import CommandError, ProjectNotFound
 from infrastructure.persistence.projects import get_read_store as get_projects_store
 from application.projects.system import get_projects_app
 from api.deps import Principal, require_admin
@@ -40,25 +39,28 @@ def stats(principal: Principal = Depends(require_admin)):
 
 @router.post("/roles/assign")
 def assign_role(body: RoleAssign, principal: Principal = Depends(require_admin)):
+    project_id, role = str(body.project_id), body.role.value
     try:
-        get_projects_app().add_member(UUID(body.project_id), body.user_id, body.role)
+        get_projects_app().add_member(body.project_id, body.user_id, role)
     except ProjectNotFound:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Project not found")
+    except CommandError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc))
     get_audit_store().append(
         {
             "action": "admin.role_assigned",
             "actor": principal.sub,
             "target_type": "membership",
-            "target_id": f"{body.project_id}:{body.user_id}",
+            "target_id": f"{project_id}:{body.user_id}",
             "metadata": {
                 "user_id": body.user_id,
-                "project_id": body.project_id,
-                "role": body.role,
+                "project_id": project_id,
+                "role": role,
             },
             "created_at": _now(),
         }
     )
-    return {"user_id": body.user_id, "project_id": body.project_id, "role": body.role}
+    return {"user_id": body.user_id, "project_id": project_id, "role": role}
 
 
 @router.get("/users")
