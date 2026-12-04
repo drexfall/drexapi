@@ -12,6 +12,7 @@ from application.scan import get_scan_app
 from infrastructure.persistence.scan import get_scan_store
 from api.deps import Principal, require_principal
 from api.scan.schemas import ScanCreate, ScanPatch
+from api.scan.schemas.target_url import is_web_url
 
 
 crud = APIRouter(prefix="/scan-codes", tags=["scan"])
@@ -64,7 +65,8 @@ def scan_index():
 @public.get("/{code_id}")
 def resolve(code_id: str):
 	doc = get_scan_store().get_by_code(code_id)
-	if not doc or not doc["is_active"]:
+	# is_web_url also covers codes saved before target URLs were validated
+	if not doc or not doc["is_active"] or not is_web_url(doc["target_url"]):
 		raise HTTPException(status.HTTP_404_NOT_FOUND, "Code not found")
 	get_scan_app().hit(UUID(doc["id"]))
 	return RedirectResponse(doc["target_url"], status_code=status.HTTP_302_FOUND)
