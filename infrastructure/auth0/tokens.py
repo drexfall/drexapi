@@ -1,0 +1,176 @@
+"""Auth0 bearer-token validation (JWKS / RS256, with /userinfo fallback).
+
+Framework-free: the FastAPI dependencies that wrap verify_token and JIT-provision
+the UserProfile live in api/deps.py.
+"""
+
+import hashlib
+import threading
+import time
+from dataclasses import dataclass
+from typing import Any
+
+import jwt
+import requests
+from jwt import PyJWKClient
+
+from infrastructure.config import Settings, get_settings
+
+
+class Auth0Error(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Principal:
+    sub: str
+    email: str
+    email_verified: bool
+    raw: dict[str, Any]
+    is_admin: bool = False
+    username: str = ""
+
+
+class _JWKSCache:
+    def __init__(self, jwks_uri: str, ttl: int = 86_400):
+        self._uri = jwks_uri
+        self._ttl = ttl
+        self._client: PyJWKClient | None = None
+        self._loaded_at = 0.0
+        self._lock = threading.Lock()
+
+    def client(self) -> PyJWKClient:
+        now = time.time()
+        if self._client is None or now - self._loaded_at > self._ttl:
+            with self._lock:
+                if self._client is None or time.time() - self._loaded_at > self._ttl:
+                    self._client = PyJWKClient(self._uri, cache_keys=True)
+                    self._loaded_at = time.time()
+        return self._client
+
+
+_jwks: _JWKSCache | None = None
+_jwks_lock = threading.Lock()
+
+
+def _jwks_cache(settings: Settings) -> _JWKSCache:
+    global _jwks
+    if _jwks is None:
+        with _jwks_lock:
+            if _jwks is None:
+                if not settings.auth0_domain:
+                    raise Auth0Error("AUTH0_DOMAIN not configured")
+                _jwks = _JWKSCache(
+                    f"https://{settings.auth0_domain}/.well-known/jwks.json"
+                )
+    return _jwks
+
+
+def _userinfo(token: str, settings: Settings) -> dict[str, Any]:
+    if not settings.auth0_domain:
+        raise Auth0Error("AUTH0_DOMAIN not configured")
+    try:
+        resp = requests.get(
+            f"https://{settings.auth0_domain}/userinfo",
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=5,
+        )
+        print(resp.json(), resp.status_code)
+    except requests.RequestException as exc:
+        raise Auth0Error(f"userinfo unreachable: {exc}") from exc
+    if resp.status_code != 200:
+        raise Auth0Error(f"userinfo failed: {resp.status_code}")
+    return resp.json()
+
+
+def _claims_from_userinfo(token: str, settings: Settings) -> Principal:
+    info = _userinfo(token, settings)
+    print(info)
+    sub = info.get("sub")
+    if not sub:
+        raise Auth0Error("userinfo missing sub")
+    ns = settings.auth0_claims_namespace
+    return Principal(
+        sub=sub,
+        email=info.get("email") or info.get(f"{ns}email", ""),
+        email_verified=bool(
+            info.get("email_verified") or info.get(f"{ns}email_verified")
+        ),
+        raw=info,
+    )
+
+
+_email_cache: dict[str, tuple[float, str, bool]] = {}
+_email_cache_lock = threading.Lock()
+_EMAIL_CACHE_MAX = 10_000
+
+
+def _cached_userinfo_email(
+    token: str, payload: dict[str, Any], settings: Settings
+) -> tuple[str, bool]:
+    key = hashlib.sha256(token.encode()).hexdigest()
+    now = time.time()
+    hit = _email_cache.get(key)
+    if hit and hit[0] > now:
+        return hit[1], hit[2]
+    info = _userinfo(token, settings)
+    ns = settings.auth0_claims_namespace
+    email = info.get("email") or info.get(f"{ns}email", "")
+    verified = bool(info.get("email_verified") or info.get(f"{ns}email_verified"))
+    with _email_cache_lock:
+        if len(_email_cache) >= _EMAIL_CACHE_MAX:
+            for k in [k for k, v in _email_cache.items() if v[0] <= now]:
+                del _email_cache[k]
+            if len(_email_cache) >= _EMAIL_CACHE_MAX:
+                _email_cache.clear()
+        # until the token expires
+        _email_cache[key] = (float(payload.get("exp", now)), email, verified)
+    return email, verified
+
+
+def verify_token(token: str, settings: Settings) -> Principal:
+    if not token:
+        raise Auth0Error("Empty token")
+
+    # JWE access tokens (5 parts) are encrypted with Auth0 keys — validate via /userinfo
+    if token.count(".") == 4:
+        return _claims_from_userinfo(token, settings)
+
+    try:
+        signing_key = _jwks_cache(settings).client().get_signing_key_from_jwt(token).key
+    except Auth0Error:
+        raise
+    except Exception as exc:
+        raise Auth0Error(f"JWKS lookup failed: {exc}") from exc
+
+    try:
+        payload = jwt.decode(
+            token,
+            signing_key,
+            algorithms=["RS256"],
+            audience=settings.auth0_audience,
+            issuer=f"https://{settings.auth0_domain}/",
+            options={"require": ["exp", "iat", "sub"]},
+        )
+    except jwt.ExpiredSignatureError as exc:
+        raise Auth0Error("Token expired") from exc
+    except jwt.InvalidTokenError as exc:
+        raise Auth0Error(f"Invalid token: {exc}") from exc
+
+    sub = payload.get("sub")
+    if not sub:
+        raise Auth0Error("Token missing sub")
+    ns = settings.auth0_claims_namespace
+    email = payload.get("email") or payload.get(f"{ns}email", "")
+    email_verified = bool(
+        payload.get("email_verified") or payload.get(f"{ns}email_verified")
+    )
+
+    # Auth0 puts no email in access tokens unless a Login Action adds the
+    # namespaced claim. Provisioning requires one, so fall back to /userinfo,
+    # once per token: Auth0 rate-limits /userinfo per user, and an app makes
+    # many requests with the same token.
+    if not email:
+        email, email_verified = _cached_userinfo_email(token, payload, settings)
+
+    return Principal(sub=sub, email=email, email_verified=email_verified, raw=payload)
