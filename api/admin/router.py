@@ -1,5 +1,6 @@
 """Platform-admin endpoints (replaces administration app). Gated by require_admin."""
 
+import logging
 from datetime import datetime, timezone
 from uuid import UUID
 
@@ -16,6 +17,7 @@ from api.deps import Principal, require_admin
 from api.admin.schemas import AdminUserPatch, RoleAssign
 
 router = APIRouter(prefix="/admin", tags=["admin"])
+log = logging.getLogger(__name__)
 
 
 def _now() -> str:
@@ -99,8 +101,9 @@ def delete_user_endpoint(username: str, principal: Principal = Depends(require_a
         raise HTTPException(status.HTTP_404_NOT_FOUND, "User not found")
     try:
         delete_user(doc["sub"])
-    except Auth0MgmtError as exc:
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc))
+    except Auth0MgmtError:
+        log.exception("admin delete of %s failed", doc["sub"])
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Auth0 refused the delete; see server logs.")
     get_accounts_app().delete(doc["sub"])
     get_audit_store().append(
         {

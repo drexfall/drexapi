@@ -1,5 +1,6 @@
 """Auth/account/profile endpoints (replaces accounts.urls_auth/urls_account + core profiles)."""
 from datetime import datetime, timezone
+import logging
 
 from fastapi import APIRouter, Depends, HTTPException, status
 
@@ -9,6 +10,8 @@ from infrastructure.persistence.accounts import get_audit_store, get_profile_sto
 from infrastructure.persistence.projects import get_read_store as get_projects_store
 from api.deps import Principal, require_principal
 from api.accounts.schemas import ProfilePatch
+
+log = logging.getLogger(__name__)
 
 
 def _me_doc(principal: Principal) -> dict:
@@ -44,8 +47,9 @@ def _password_reset(principal: Principal = Depends(require_principal)):
 		raise HTTPException(status.HTTP_400_BAD_REQUEST, "No email on account.")
 	try:
 		trigger_password_reset(principal.email)
-	except Auth0MgmtError as exc:
-		raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc))
+	except Auth0MgmtError:
+		log.exception("password reset failed for %s", principal.sub)
+		raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Could not start the password reset. Try again later.")
 	get_audit_store().append({
 		"action": "password.reset_requested", "actor": principal.sub,
 		"target_type": "user", "target_id": principal.sub, "metadata": {},
@@ -57,8 +61,9 @@ def _password_reset(principal: Principal = Depends(require_principal)):
 def _delete_me(principal: Principal = Depends(require_principal)):
 	try:
 		delete_user(principal.sub)
-	except Auth0MgmtError as exc:
-		raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc))
+	except Auth0MgmtError:
+		log.exception("account delete failed for %s", principal.sub)
+		raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Could not delete the account. Try again later.")
 	get_accounts_app().delete(principal.sub)
 	# products keyed by sub forget the member too
 	from application.bookd.service import get_bookd_app

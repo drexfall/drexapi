@@ -5,6 +5,7 @@ the UserProfile live in api/deps.py.
 """
 
 import hashlib
+import logging
 import threading
 import time
 from dataclasses import dataclass
@@ -15,6 +16,8 @@ import requests
 from jwt import PyJWKClient
 
 from infrastructure.config import Settings, get_settings
+
+log = logging.getLogger(__name__)
 
 
 class Auth0Error(Exception):
@@ -76,7 +79,8 @@ def _userinfo(token: str, settings: Settings) -> dict[str, Any]:
             timeout=5,
         )
     except requests.RequestException as exc:
-        raise Auth0Error(f"userinfo unreachable: {exc}") from exc
+        log.warning("auth0 /userinfo unreachable: %s", exc)
+        raise Auth0Error("Could not verify token") from exc
     if resp.status_code != 200:
         raise Auth0Error(f"userinfo failed: {resp.status_code}")
     return resp.json()
@@ -145,7 +149,8 @@ def verify_token(token: str, settings: Settings) -> Principal:
     except Auth0Error:
         raise
     except Exception as exc:
-        raise Auth0Error(f"JWKS lookup failed: {exc}") from exc
+        log.info("JWKS signing key lookup failed: %s", exc)
+        raise Auth0Error("Invalid token") from exc
 
     try:
         payload = jwt.decode(

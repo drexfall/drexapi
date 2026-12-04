@@ -2,6 +2,7 @@
 
 Every form belongs to a project; access follows the caller's project role."""
 
+import logging
 from pathlib import PurePosixPath
 from uuid import UUID, uuid4
 
@@ -39,6 +40,7 @@ from infrastructure.config import get_settings
 from infrastructure.persistence import projects as readmodel
 
 router = APIRouter(prefix="/forms", tags=["forms"])
+log = logging.getLogger(__name__)
 
 _IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 MAX_IMAGE_BYTES = 10 * MB
@@ -206,6 +208,7 @@ async def upload_image(
         url, fid = ImageKitStorage(get_settings()).upload(
             data, filename=f"{uuid4().hex}{ext}", folder="/uploads"
         )
-    except Exception as exc:
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc))
+    except Exception:
+        log.exception("image upload failed")
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Image upload failed. Try again later.")
     return {"url": url, "id": fid}
