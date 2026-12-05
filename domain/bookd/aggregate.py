@@ -2,7 +2,7 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 
 from eventsourcing.domain import Aggregate, event
 
-from domain.bookd.tiers import TIERS, is_tier
+from domain.bookd.tiers import FREE_TIER, TIERS, is_tier, monthly_unlocks, tier_id
 
 
 class UnlockRefused(Exception):
@@ -25,8 +25,8 @@ class Reader(Aggregate):
 		self._reset()
 
 	def _reset(self) -> None:
-		self.tier = "free"
-		# ISO timestamp the paid period ends; None on Free
+		self.tier = FREE_TIER
+		# ISO timestamp the paid period ends; None on a free plan
 		self.renews_at: str | None = None
 		# {"2026-12": ["dracula", ...]}
 		self.unlocks: dict[str, list[str]] = {}
@@ -38,14 +38,15 @@ class Reader(Aggregate):
 	def change_plan(self, tier: str, renews_at: str | None) -> None:
 		if not is_tier(tier):
 			raise ValueError(f"unknown tier: {tier}")
-		self._plan_changed(tier=tier, renews_at=None if tier == "free" else renews_at)
+		self._plan_changed(tier=tier, renews_at=None if TIERS[tier].price == 0 else renews_at)
 
 	@event("PlanChanged")
 	def _plan_changed(self, tier: str, renews_at: str | None) -> None:
-		self.tier = tier
+		# Old events carry the ids of the plans before Peach / Navy / Gold.
+		self.tier = tier_id(tier)
 		self.renews_at = renews_at
 
-	# --- monthly unlocks (Basic) ---
+	# --- monthly unlocks (no plan sells them now; kept for old events) ---
 
 	def unlocks_used(self, period: str) -> int:
 		return len(self.unlocks.get(period, []))
@@ -57,7 +58,7 @@ class Reader(Aggregate):
 		"""Spend one of this month's unlocks on `book`. Returns unlocks used.
 
 		Unlocking a book twice in a month is free and records nothing."""
-		allowed = TIERS[self.tier].monthly_books
+		allowed = monthly_unlocks(self.tier)
 		if allowed == 0:
 			raise UnlockRefused("upgrade", allowed)
 		if allowed is None or self.has_unlocked(book, period):
@@ -71,7 +72,7 @@ class Reader(Aggregate):
 	def _book_unlocked(self, book: str, period: str) -> None:
 		self.unlocks = {**self.unlocks, period: [*self.unlocks.get(period, []), book]}
 
-	# --- My List ---
+	# --- Library (the saved list) ---
 
 	def in_list(self, book: str) -> bool:
 		return any(i["book"] == book for i in self.my_list)
@@ -97,5 +98,5 @@ class Reader(Aggregate):
 	@event("Erased")
 	def erase(self) -> None:
 		"""The member deleted their bookd data (or their whole account): back to a
-		fresh Free member. The sub stays, so signing in again reuses this stream."""
+		fresh member on the free plan. The sub stays, so signing in again reuses this stream."""
 		self._reset()

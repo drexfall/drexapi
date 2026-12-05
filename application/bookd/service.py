@@ -7,7 +7,7 @@ from eventsourcing.persistence import IntegrityError
 from eventsourcing.system import SingleThreadedRunner, System
 
 from domain.bookd.aggregate import Reader, UnlockRefused
-from domain.bookd.tiers import unlock_period
+from domain.bookd.tiers import TIERS, unlock_period
 from infrastructure.config import get_settings
 from infrastructure.persistence.bookd import get_progress_store, get_reader_store
 from infrastructure.projections.bookd import BookdReadModel
@@ -52,7 +52,7 @@ class Bookd(Application):
 		return get_reader_store().get_by_sub(sub)
 
 	def apply_plan(self, sub: str, tier: str) -> dict:
-		renews = None if tier == "free" else (_now() + PERIOD).isoformat()
+		renews = None if TIERS[tier].price == 0 else (_now() + PERIOD).isoformat()
 		self._retry(sub, lambda r: r.change_plan(tier, renews))
 		return get_reader_store().get_by_sub(sub)
 

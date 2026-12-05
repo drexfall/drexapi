@@ -13,8 +13,9 @@ from api.bookd.schemas.me import Me
 from api.bookd.schemas.me_after_plan_change import MeAfterPlanChange
 from api.bookd.schemas.narration import Narration
 from api.bookd.schemas.narration_track import NarrationTrack
+from api.bookd.schemas.newsletter_in import NewsletterIn
 from api.bookd.schemas.ok import Ok
-from api.bookd.schemas.plan import Plan
+from api.bookd.schemas.plan import Plan, Plans
 from api.bookd.schemas.progress import Progress
 from api.bookd.schemas.progress_in import ProgressIn
 from api.bookd.schemas.search_results import SearchResults
@@ -39,8 +40,10 @@ __all__ = [
 	"MeAfterPlanChange",
 	"Narration",
 	"NarrationTrack",
+	"NewsletterIn",
 	"Ok",
 	"Plan",
+	"Plans",
 	"Progress",
 	"ProgressIn",
 	"SearchResults",

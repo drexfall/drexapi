@@ -1,10 +1,11 @@
 import time
 
 from domain.bookd.tiers import (
-    TIERS,
     Access,
     chapter_lock,
+    monthly_unlocks,
     narration_lock,
+    tier_id,
     unlock_period,
 )
 from infrastructure.bookd.media import playable_url
@@ -27,16 +28,15 @@ CONTINUE_LIMIT = 20
 def access_for(reader: dict | None, book: str) -> Access:
     if reader is None:
         return Access(tier=None)
-    if reader["tier"] != "basic":
-        # only Basic counts unlocks
-        return Access(tier=reader["tier"])
+    # Read models written before Peach / Navy / Gold may hold old tier ids.
+    tier = tier_id(reader["tier"])
     used = reader["unlocks"].get(unlock_period(), [])
-    return Access(tier="basic", unlocked=book in used, unlocks_used=len(used))
+    return Access(tier=tier, unlocked=book in used, unlocks_used=len(used))
 
 
 def usage_for(reader: dict) -> dict:
     period = unlock_period()
-    allowed = TIERS[reader["tier"]].monthly_books
+    allowed = monthly_unlocks(reader["tier"])
     return {
         "period": period,
         "unlocks_used": 0 if allowed == 0 else len(reader["unlocks"].get(period, [])),
@@ -44,14 +44,19 @@ def usage_for(reader: dict) -> dict:
     }
 
 
-def me(*, user_id: str, email: str | None, name: str, reader: dict) -> dict:
+def me(
+    *, user_id: str, email: str | None, name: str, reader: dict,
+    avatar_url: str | None = None, username: str | None = None,
+) -> dict:
     return {
         "user": {
             "id": user_id,
             "email": email or None,
             "name": name,
-            "tier": reader["tier"],
+            "tier": tier_id(reader["tier"]),
             "renews_at": reader["renews_at"],
+            "avatar_url": avatar_url or None,
+            "username": username or None,
         },
         "usage": usage_for(reader),
     }
@@ -104,7 +109,7 @@ def catalog(reader: dict | None) -> dict:
             card(by_slug[i["book"]]) for i in reader["my_list"] if i["book"] in by_slug
         ]
         if mine:
-            rows.append({"id": "my-list", "title": "My List", "books": mine})
+            rows.append({"id": "my-list", "title": "Library", "books": mine})
 
     if featured:
         rows.append(

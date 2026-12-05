@@ -7,12 +7,12 @@ import requests
 from infrastructure.bookd.media import (
 	R2_PREFIX,
 	imagekit_configured,
-	imagekit_upload_from_url,
+	imagekit_upload,
+	is_imagekit_url,
 	r2_configured,
 	r2_exists,
 	r2_put,
 )
-from infrastructure.config import get_settings
 from infrastructure.persistence.bookd import get_catalog_store, mongo_configured
 
 AGENT = {"User-Agent": "bookd-media-sync/1.0"}
@@ -22,23 +22,33 @@ def _books(only: set[str]) -> list[dict]:
 	return [b for b in get_catalog_store().books() if not only or b["slug"] in only]
 
 
+def _download_cover(url: str) -> bytes:
+	"""The full-size cover where there is one (ImageKit resizes per request, so the thumbnail
+	would cap quality), else the URL as stored."""
+	sources = [url.removesuffix("cover-thumbnail.jpg") + "cover.jpg", url] if url.endswith("cover-thumbnail.jpg") else [url]
+	for i, source in enumerate(sources):
+		res = requests.get(source, headers=AGENT, timeout=60)
+		if res.ok and res.headers.get("Content-Type", "").startswith("image/"):
+			return res.content
+		if i == len(sources) - 1:
+			res.raise_for_status()
+			raise RuntimeError(f"{source} is not an image ({res.headers.get('Content-Type')})")
+	raise AssertionError("unreachable")
+
+
 def sync_covers(only: set[str]) -> None:
 	if not imagekit_configured():
-		print("covers: skipped, IMAGEKIT_PRIVATE / IMAGEKIT_URL_ENDPOINT not set")
+		print("covers: skipped, IMAGEKIT_PRIVATE not set")
 		return
-	endpoint = get_settings().imagekit_url_endpoint
 	rows = _books(only)
-	todo = [b for b in rows if b.get("cover_url") and not b["cover_url"].startswith(endpoint)]
+	todo = [b for b in rows if b.get("cover_url") and not is_imagekit_url(b["cover_url"])]
 	print(f"covers: {len(todo)} to upload, {len(rows) - len(todo)} already on ImageKit")
 
 	def one(b: dict) -> None:
-		# The full-size cover; ImageKit resizes per request, so the thumbnail would cap quality.
-		source = b["cover_url"].removesuffix("cover-thumbnail.jpg") + "cover.jpg" \
-			if b["cover_url"].endswith("cover-thumbnail.jpg") else b["cover_url"]
 		try:
-			url = imagekit_upload_from_url(source, f"{b['slug']}.jpg", "/bookd/covers")
+			url = imagekit_upload(_download_cover(b["cover_url"]), f"{b['slug']}.jpg", "/bookd/covers")
 		except Exception as exc:
-			print(f"  {b['slug']}: {exc}")
+			print(f"  {b['slug']}: {exc} (kept {b['cover_url']}; re-run to retry)")
 			return
 		get_catalog_store().set_cover(b["slug"], url)
 		print(f"  {b['slug']} -> {url}")

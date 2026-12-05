@@ -7,9 +7,9 @@ from api.bookd import schemas as s
 from application.accounts import get_accounts_app
 from application.bookd import queries
 from application.bookd.service import Bookd, UnlockRefused, billing, get_bookd_app
-from domain.bookd.tiers import TIERS, chapter_lock
+from domain.bookd.tiers import GUEST_CHAPTERS, SUGGESTED_TIER, TIERS, chapter_lock, monthly_unlocks
 from infrastructure.config import Settings, get_settings
-from infrastructure.persistence.bookd import get_catalog_store
+from infrastructure.persistence.bookd import get_catalog_store, get_newsletter_store
 
 PREFIX = "/bookd"
 
@@ -94,7 +94,10 @@ def _me(p: Principal, reader: dict) -> dict:
 		or (p.email.split("@")[0] if p.email else "")
 		or "Reader"
 	)
-	return queries.me(user_id=profile.get("id", reader["id"]), email=p.email, name=name, reader=reader)
+	return queries.me(
+		user_id=profile.get("id", reader["id"]), email=p.email, name=name, reader=reader,
+		avatar_url=profile.get("avatar_url"), username=profile.get("username") or p.username,
+	)
 
 
 router = APIRouter(prefix=PREFIX, tags=["bookd"])
@@ -103,9 +106,25 @@ router = APIRouter(prefix=PREFIX, tags=["bookd"])
 # --- plans ---
 
 
-@router.get("/plans", response_model=list[s.Plan])
+@router.get("/plans", response_model=s.Plans)
 def plans():
-	return [t.doc() for t in TIERS.values()]
+	"""The plans on sale, in order, with what a visitor without an account gets."""
+	return {
+		"plans": [t.doc() for t in TIERS.values()],
+		"guest_chapters": GUEST_CHAPTERS,
+		"suggested": SUGGESTED_TIER,
+	}
+
+
+# --- newsletter ---
+
+
+@router.post("/newsletter", response_model=s.Ok, responses={400: {"model": s.ApiError}})
+def newsletter(body: s.NewsletterIn):
+	"""Add an address to the newsletter list. The same answer whether or not it was
+	already on it, so the form can't be used to find out who is."""
+	get_newsletter_store().subscribe(body.email.lower(), body.source)
+	return {"ok": True}
 
 
 # --- catalog ---
@@ -157,20 +176,21 @@ def chapter(slug: str, idx: str, p: Principal | None = Depends(maybe_member), ap
 
 @router.post("/books/{slug}/unlock", response_model=s.UnlockResult, responses={403: {"model": s.ApiError}})
 def unlock(slug: str, p: Principal = Depends(member), app: Bookd = Depends(_app)):
-	"""Basic members spend one of their monthly unlocks on a book."""
+	"""Spend one of the month's unlocks on a book. No plan sells unlocks now: plans that open
+	every chapter answer unlocked, the others are told to upgrade."""
 	tier = app.ensure(p.sub)["tier"]
-	allowed = TIERS[tier].monthly_books
+	allowed = monthly_unlocks(tier)
 	if allowed is None:
 		return {"unlocked": True, "unlocks_used": 0, "unlocks_allowed": None}
 	if allowed == 0:
-		raise BookdError(403, "locked", "The Free plan only includes first chapters.", "upgrade")
+		raise BookdError(403, "locked", "Your plan only includes the first chapters.", "upgrade")
 	if not queries.book_exists(slug):
 		raise _not_found()
 	try:
 		used = app.unlock(p.sub, slug)
 	except UnlockRefused as exc:
 		if exc.reason == "upgrade":
-			raise BookdError(403, "locked", "The Free plan only includes first chapters.", "upgrade")
+			raise BookdError(403, "locked", "Your plan only includes the first chapters.", "upgrade")
 		raise BookdError(403, "locked", f"You've used your {exc.allowed} books for this month.", "limit_reached")
 	return {"unlocked": True, "unlocks_used": used, "unlocks_allowed": allowed}
 

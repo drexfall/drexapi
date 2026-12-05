@@ -2,12 +2,13 @@ from eventsourcing.dispatch import singledispatchmethod
 from eventsourcing.system import ProcessApplication
 
 from domain.bookd.aggregate import Reader
+from domain.bookd.tiers import FREE_TIER, tier_id
 from infrastructure.persistence.bookd import get_reader_store
 
 
 def _fresh(rid: str, sub: str, ts: str) -> dict:
 	return {
-		"id": rid, "sub": sub, "tier": "free", "renews_at": None,
+		"id": rid, "sub": sub, "tier": FREE_TIER, "renews_at": None,
 		"unlocks": {}, "my_list": [], "created_at": ts, "updated_at": ts,
 	}
 
@@ -33,7 +34,7 @@ class BookdReadModel(ProcessApplication):
 	@policy.register
 	def _plan(self, e: Reader.PlanChanged, processing_event):
 		def fn(doc):
-			doc["tier"] = e.tier
+			doc["tier"] = tier_id(e.tier)
 			doc["renews_at"] = e.renews_at
 
 		self._patch(e, fn)

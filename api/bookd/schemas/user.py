@@ -9,3 +9,7 @@ class User(CamelModel):
 	name: str
 	tier: TierId
 	renews_at: str | None
+	# their drexapi username, unique and URL-safe: the app's /<username>/library
+	username: str | None = None
+	# the picture on their drexapi profile, if they set one
+	avatar_url: str | None = None

@@ -6,10 +6,22 @@ from api.bookd.schemas.base import CamelModel
 class Plan(CamelModel):
 	id: TierId
 	name: str
-	price_cents: int
+	# monthly, in the currency's minor unit (paise for INR)
+	price: int
+	currency: str
 	tagline: str
 	perks: list[str]
-	monthly_books: int | None
+	# chapters of each licensed book; None = all
+	chapters: int | None
+	user_books: bool
 	narration: bool
+	translations: bool
 	read_aloud: bool
-	screens: int
+
+
+class Plans(CamelModel):
+	plans: list[Plan]
+	# chapters of every book a visitor reads without an account
+	guest_chapters: int
+	# the plan the app points people to
+	suggested: TierId

@@ -200,6 +200,37 @@ class MongoProgressStore:
 		self._coll.delete_many({"sub": sub})
 
 
+# --- newsletter ---
+
+
+class InMemoryNewsletterStore:
+	def __init__(self) -> None:
+		self._docs: dict[str, dict] = {}
+
+	def subscribe(self, email: str, source: str) -> None:
+		self._docs.setdefault(email, {"email": email, "source": source, "created_at": _now()})
+
+
+class MongoNewsletterStore:
+	"""One document per address, keyed by it: subscribing twice changes nothing."""
+
+	def __init__(self, settings: Settings) -> None:
+		self._coll = _mongo_db(settings.mongo_uri, settings.mongo_db)["bookd_newsletter"]
+
+	def subscribe(self, email: str, source: str) -> None:
+		self._coll.update_one(
+			{"_id": email},
+			{"$setOnInsert": {"email": email, "source": source, "created_at": _now()}},
+			upsert=True,
+		)
+
+
+@lru_cache
+def get_newsletter_store() -> InMemoryNewsletterStore | MongoNewsletterStore:
+	s = get_settings()
+	return MongoNewsletterStore(s) if s.mongo_uri else InMemoryNewsletterStore()
+
+
 # --- selection ---
 
 _override: dict | None = None

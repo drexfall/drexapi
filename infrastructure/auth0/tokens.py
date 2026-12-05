@@ -41,7 +41,9 @@ class _JWKSCache:
         if self._client is None or now - self._loaded_at > self._ttl:
             with self._lock:
                 if self._client is None or time.time() - self._loaded_at > self._ttl:
-                    self._client = PyJWKClient(self._uri, cache_keys=True)
+                    # Our own User-Agent: Cloudflare, in front of the Auth0 custom domain, answers
+                    # urllib's default (Python-urllib/x.y) with 403, and then no token verifies.
+                    self._client = PyJWKClient(self._uri, cache_keys=True, headers={"User-Agent": "drexapi/1.0"})
                     self._loaded_at = time.time()
         return self._client
 

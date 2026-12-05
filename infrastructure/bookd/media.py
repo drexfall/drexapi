@@ -83,24 +83,33 @@ def r2_put(key: str, body: bytes, content_type: str) -> None:
 
 
 def imagekit_configured(s: Settings | None = None) -> bool:
+	"""Uploading needs only the private key; ImageKit answers with the file's URL."""
 	s = s or get_settings()
-	return bool(s.imagekit_private and s.imagekit_url_endpoint)
+	return bool(s.imagekit_private)
 
 
-def imagekit_upload_from_url(source_url: str, file_name: str, folder: str) -> str:
-	"""ImageKit fetches `source_url` itself; returns the hosted URL."""
+def is_imagekit_url(url: str, s: Settings | None = None) -> bool:
+	s = s or get_settings()
+	return "imagekit.io/" in url or bool(s.imagekit_url_endpoint and url.startswith(s.imagekit_url_endpoint))
+
+
+def imagekit_upload(body: bytes, file_name: str, folder: str, content_type: str = "image/jpeg") -> str:
+	"""Uploads the file's bytes, replacing any file of the same name; returns the hosted URL.
+
+	The bytes, not a URL for ImageKit to fetch: Standard Ebooks answers ImageKit's fetcher with 403.
+	"""
 	s = get_settings()
 	res = requests.post(
 		"https://upload.imagekit.io/api/v1/files/upload",
 		auth=(s.imagekit_private, ""),
 		files={
-			"file": (None, source_url),
+			"file": (file_name, body, content_type),
 			"fileName": (None, file_name),
 			"folder": (None, folder),
 			"useUniqueFileName": (None, "false"),
 			"overwriteFile": (None, "true"),
 		},
-		timeout=60,
+		timeout=120,
 	)
 	if not res.ok:
 		raise RuntimeError(f"ImageKit {res.status_code} {res.text[:300]}")
