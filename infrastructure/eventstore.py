@@ -8,13 +8,14 @@ LEGACY_MODULES = {
     "es.forms.domain": "domain.forms.aggregate",
     "es.scan.domain": "domain.scan.aggregate",
     "es.carousels.domain": "domain.carousels.aggregate",
-    "es.catalogue.domain": "domain.catalogue.aggregate",
+    "es.catalogue.domain": "domain.trackistor.aggregate",
     "domain.projects": "domain.projects.aggregate",
     "domain.accounts": "domain.accounts.aggregate",
     "domain.forms": "domain.forms.aggregate",
     "domain.scan": "domain.scan.aggregate",
     "domain.carousels": "domain.carousels.aggregate",
-    "domain.catalogue": "domain.catalogue.aggregate",
+    "domain.catalogue": "domain.trackistor.aggregate",
+    "domain.catalogue.aggregate": "domain.trackistor.aggregate",
 }
 
 

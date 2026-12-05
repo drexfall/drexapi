@@ -10,9 +10,9 @@ from api.accounts import router as accounts
 from api.admin import router as admin
 from api.bookd import router as bookd
 from api.carousels import router as carousels
-from api.catalogue.routers import catalogue
-from api.catalogue.routers import ingest as catalogue_ingest
-from api.catalogue.routers import projects as catalogue_projects
+from api.trackistor.routers import trackistor
+from api.trackistor.routers import ingest as trackistor_ingest
+from api.trackistor.routers import projects as trackistor_projects
 from api.forms import router as forms
 from api.mcp import lifespan as mcp_lifespan
 from api.mcp import mcp_app
@@ -126,10 +126,10 @@ app.include_router(projects.router)
 app.include_router(forms.router)
 app.include_router(scan.crud)
 app.include_router(carousels.router)
-# parts catalogue (PartsPulse)
-app.include_router(catalogue.router)
-app.include_router(catalogue_projects.router)
-app.include_router(catalogue_ingest.router)
+# trackistor (PartsPulse)
+app.include_router(trackistor.router)
+app.include_router(trackistor_projects.router)
+app.include_router(trackistor_ingest.router)
 app.include_router(parser.router)
 # accounts / profiles
 app.include_router(accounts.account_router)

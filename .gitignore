@@ -1,6 +1,4 @@
 .env
-/staticfiles
-/static/dist
 *.ignore.*
 .idea
 *__pycache__

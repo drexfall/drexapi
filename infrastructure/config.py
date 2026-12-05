@@ -17,7 +17,7 @@ class Settings(BaseSettings):
     postgres_user: str = ""
     postgres_password: str = ""
 
-    # --- Auth0 (mirrors Django settings) ---
+    # --- Auth0 ---
     auth0_domain: str = ""
     auth0_audience: str = ""
     auth0_claims_namespace: str = "https://drexapi/"
@@ -34,8 +34,8 @@ class Settings(BaseSettings):
     # --- carousel ingest (shared-secret machine channel) ---
     carousel_ingest_token: str = ""
 
-    # --- catalogue ingest (local PartsPulse scraper; shared-secret machine channel) ---
-    catalogue_ingest_token: str = ""
+    # --- trackistor ingest (local PartsPulse scraper; shared-secret machine channel) ---
+    trackistor_ingest_token: str = ""
 
     # --- MCP (projects + forms at /mcp) ---
     # public URL of the MCP endpoint, advertised in OAuth protected-resource metadata
@@ -66,7 +66,7 @@ class Settings(BaseSettings):
     celery_result_backend: str = "redis://localhost:6379/0"
 
     # --- Mongo read models ---
-    # accepts either MONGO_URI (Django side) or MONGODB_URI (existing .env)
+    # accepts either MONGO_URI or MONGODB_URI
     mongo_uri: str = Field(
         default="", validation_alias=AliasChoices("MONGO_URI", "MONGODB_URI")
     )

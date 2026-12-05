@@ -68,7 +68,7 @@ class RealRenderer:
 		self._storage = storage
 
 	def render(self, slide, *, carousel_id, order, total, category, credibility):
-		from .renderer import render_slide_png  # de-Djangoed local copy
+		from .renderer import render_slide_png
 
 		png = render_slide_png(
 			slide, order=order, total=total, category=category, credibility=credibility
