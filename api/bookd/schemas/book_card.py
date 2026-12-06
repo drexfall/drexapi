@@ -9,3 +9,5 @@ class BookCard(CamelModel):
 	year: int | None
 	genres: list[str]
 	has_narration: bool
+	# BCP-47 code of the book's text ("hi", "bn", "fr"); the app picks fonts, direction and voice by it.
+	language: str = "en"

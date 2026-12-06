@@ -62,11 +62,28 @@ def _tag(xml: str, name: str) -> str | None:
 	return strip_tags(m.group(1)) if m else None
 
 
+# Paragraphs, and the table rows plays are set in (persona cell, then the line), in reading order.
+_BLOCK = re.compile(r"<p(?:\s[^>]*)?>([\s\S]*?)</p>|<tr(?:\s[^>]*)?>([\s\S]*?)</tr>")
+
+
+def _block_text(m: re.Match) -> str:
+	if m.group(1) is not None:
+		return strip_tags(m.group(1))
+	cells = re.findall(r"<td([^>]*)(?:/>|>([\s\S]*?)</td>)", m.group(2))
+	persona = [strip_tags(text or "") for attrs, text in cells if "z3998:persona" in attrs]
+	rest = [strip_tags(text or "") for attrs, text in cells if "z3998:persona" not in attrs]
+	line = " ".join(t for t in rest if t)
+	if persona and persona[0] and line:
+		return f"{persona[0].upper()}: {line}"
+	return line or " ".join(persona)
+
+
 def parse_chapter(xhtml: str) -> Chapter | None:
-	body = re.search(r'<body[^>]*epub:type="([^"]*)"', xhtml)
-	if not body or "bodymatter" not in body.group(1):
+	# Body text is marked bodymatter on <body> or, in some editions, on the <section> inside it.
+	types = " ".join(re.findall(r'<(?:body|section|article)[^>]*epub:type="([^"]*)"', xhtml))
+	if "bodymatter" not in types or re.search(r"\b(front|back)matter\b", types):
 		return None
-	paragraphs = [p for p in (strip_tags(m) for m in re.findall(r"<p(?:\s[^>]*)?>([\s\S]*?)</p>", xhtml)) if p]
+	paragraphs = [p for p in (_block_text(m) for m in _BLOCK.finditer(xhtml)) if p]
 	# Part dividers ("Book II") carry a heading and little else.
 	if len(" ".join(paragraphs).split()) < 80:
 		return None
@@ -106,7 +123,7 @@ def load_book(repo: str, slug: str) -> Book:
 				cover_url=f"{page_url}/downloads/cover-thumbnail.jpg", chapters=chapters)
 
 
-def load_narration(title: str, author: str, librivox_title: str | None = None) -> list[Track]:
+def load_narration(title: str, author: str, librivox_title: str | None = None, language: str = "English") -> list[Track]:
 	# LibriVox files "The War of the Worlds" as "War of the Worlds", with straight quotes.
 	lookup = re.sub(r"^(the|a|an)\s+", "", (librivox_title or title).replace("‘", "'").replace("’", "'"), flags=re.I)
 	try:
@@ -123,19 +140,19 @@ def load_narration(title: str, author: str, librivox_title: str | None = None) -
 	last_name = (author.split() or [""])[-1].lower()
 	usable = [
 		b for b in found
-		if b.get("language") == "English"
+		if b.get("language") == language
 		and b.get("sections")
-		and any(a.get("last_name", "").lower() == last_name for a in b.get("authors", []))
+		and any((a.get("last_name") or "").lower() == last_name for a in b.get("authors") or [])
 	]
 	# Prefer the plain recording over "(Dramatic Reading)" or abridged retellings.
-	match = next((b for b in usable if b["title"].strip().lower() == lookup.lower()), usable[0] if usable else None)
+	match = next((b for b in usable if (b.get("title") or "").strip().lower() == lookup.lower()), usable[0] if usable else None)
 	if not match:
 		return []
 	sections = [s for s in match["sections"] if s.get("listen_url")]
 	return [
 		Track(
 			idx=i,
-			title=s.get("title", "").strip() or f"Part {i + 1}",
+			title=(s.get("title") or "").strip() or f"Part {i + 1}",
 			url=re.sub(r"^http:", "https:", s["listen_url"]),
 			duration_sec=int(s["playtime"]) if str(s.get("playtime", "")).isdigit() and int(s["playtime"]) else None,
 		)

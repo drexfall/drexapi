@@ -10,11 +10,12 @@ from api.bookd.schemas.continue_card import ContinueCard
 from api.bookd.schemas.hero import Hero
 from api.bookd.schemas.list_state import ListState
 from api.bookd.schemas.me import Me
-from api.bookd.schemas.me_after_plan_change import MeAfterPlanChange
+from api.bookd.schemas.me_after_plan_change import Checkout, MeAfterPlanChange
 from api.bookd.schemas.narration import Narration
 from api.bookd.schemas.narration_track import NarrationTrack
 from api.bookd.schemas.newsletter_in import NewsletterIn
 from api.bookd.schemas.ok import Ok
+from api.bookd.schemas.payment_proof_in import PaymentProofIn
 from api.bookd.schemas.plan import Plan, Plans
 from api.bookd.schemas.progress import Progress
 from api.bookd.schemas.progress_in import ProgressIn
@@ -33,6 +34,7 @@ __all__ = [
 	"ChapterBook",
 	"ChapterContent",
 	"ChapterSummary",
+	"Checkout",
 	"ContinueCard",
 	"Hero",
 	"ListState",
@@ -42,6 +44,7 @@ __all__ = [
 	"NarrationTrack",
 	"NewsletterIn",
 	"Ok",
+	"PaymentProofIn",
 	"Plan",
 	"Plans",
 	"Progress",

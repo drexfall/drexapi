@@ -72,6 +72,15 @@ class Settings(BaseSettings):
     )
     mongo_db: str = "drexapi_projects"
 
+    # --- Razorpay (bookd plans). The secret never leaves drexapi; the key id goes to the app. ---
+    razorpay_id: str = Field(
+        default="", validation_alias=AliasChoices("RAZORPAY_KEY_ID", "RAZORPAY_ID")
+    )
+    razorpay_secret: str = Field(
+        default="",
+        validation_alias=AliasChoices("RAZORPAY_KEY_SECRET", "RAZORPAY_SECRET"),
+    )
+
     def cors_origin_list(self) -> list[str]:
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
 

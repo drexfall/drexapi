@@ -43,7 +43,11 @@ class _JWKSCache:
                 if self._client is None or time.time() - self._loaded_at > self._ttl:
                     # Our own User-Agent: Cloudflare, in front of the Auth0 custom domain, answers
                     # urllib's default (Python-urllib/x.y) with 403, and then no token verifies.
-                    self._client = PyJWKClient(self._uri, cache_keys=True, headers={"User-Agent": "drexapi/1.0"})
+                    self._client = PyJWKClient(
+                        self._uri,
+                        cache_keys=True,
+                        headers={"User-Agent": "drexapi/1.0"},
+                    )
                     self._loaded_at = time.time()
         return self._client
 
@@ -144,6 +148,9 @@ def verify_token(token: str, settings: Settings) -> Principal:
         signing_key = _jwks_cache(settings).client().get_signing_key_from_jwt(token).key
     except Auth0Error:
         raise
+    except TimeoutError:
+        log.info("Auth server couldn't be reached in time")
+
     except Exception as exc:
         log.info("JWKS signing key lookup failed: %s", exc)
         raise Auth0Error("Invalid token") from exc

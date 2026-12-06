@@ -19,7 +19,10 @@ AGENT = {"User-Agent": "bookd-media-sync/1.0"}
 
 
 def _books(only: set[str]) -> list[dict]:
-	return [b for b in get_catalog_store().books() if not only or b["slug"] in only]
+	# books() lists cards; the full doc carries the narration tracks.
+	store = get_catalog_store()
+	slugs = [b["slug"] for b in store.books() if not only or b["slug"] in only]
+	return [d for d in (store.book(s) for s in slugs) if d]
 
 
 def _download_cover(url: str) -> bytes:

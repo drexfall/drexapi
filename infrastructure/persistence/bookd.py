@@ -1,18 +1,44 @@
+import json
+import logging
 import re
+import zlib
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from functools import lru_cache
 
 from domain.bookd.readmodels.store import CatalogStore, ProgressStore, ReaderStore
+from infrastructure.bookd.chapter_text import ChapterNotFound, ChapterTextStore
+from infrastructure.bookd.media import r2_configured
 from infrastructure.config import Settings, get_settings
+
+_log = logging.getLogger(__name__)
 
 
 def _now() -> str:
 	return datetime.now(timezone.utc).isoformat()
 
 
+# Fields a book list doesn't need: rows and search carry thousands of books.
+_HEAVY = ("chapters", "tracks", "description")
+
+
 def _card_fields(doc: dict) -> dict:
 	# book docs without the per-chapter list, for rows and search
-	return {k: v for k, v in doc.items() if k != "chapters"}
+	return {k: v for k, v in doc.items() if k not in _HEAVY}
+
+
+def _pack(paragraphs: list[str]) -> bytes:
+	"""Chapter text is stored zlib-compressed: a few thousand books then fit a small cluster."""
+	return zlib.compress(json.dumps(paragraphs, ensure_ascii=False, separators=(",", ":")).encode(), 9)
+
+
+def _unpack(doc: dict) -> dict:
+	"""A stored chapter with its paragraphs as a list, whether stored packed or (older docs) plain."""
+	if "z" not in doc:
+		return doc
+	out = {k: v for k, v in doc.items() if k != "z"}
+	out["paragraphs"] = json.loads(zlib.decompress(doc["z"]))
+	return out
 
 
 # --- in-memory ---
@@ -57,7 +83,7 @@ class InMemoryCatalogStore:
 				t["url"] = url
 
 	def books(self) -> list[dict]:
-		return [dict(b) for b in sorted(self._books.values(), key=lambda b: b["title"])]
+		return [_card_fields(b) for b in sorted(self._books.values(), key=lambda b: b["title"])]
 
 	def book(self, slug: str) -> dict | None:
 		b = self._books.get(slug)
@@ -67,7 +93,7 @@ class InMemoryCatalogStore:
 		c = self._chapters.get((slug, idx))
 		return dict(c) if c else None
 
-	def search(self, q: str, limit: int) -> list[dict]:
+	def search(self, q: str, limit: int, languages: list[str] | None = None) -> list[dict]:
 		needle = q.lower()
 		hits = [
 			_card_fields(b)
@@ -75,8 +101,26 @@ class InMemoryCatalogStore:
 			if needle in b["title"].lower()
 			or needle in b["author"].lower()
 			or any(needle in g.lower() for g in b["genres"])
+			or b.get("language", "en") in (languages or [])
 		]
 		return hits[:limit]
+
+	def sources(self) -> dict[str, str]:
+		return {s: b.get("source", "") for s, b in self._books.items()}
+
+	def storage_bytes(self) -> int:
+		return 0
+
+	def update_book(self, slug: str, fields: dict) -> bool:
+		if slug not in self._books:
+			return False
+		self._books[slug].update(fields)
+		return True
+
+	def delete_book(self, slug: str) -> None:
+		self._books.pop(slug, None)
+		for key in [k for k in self._chapters if k[0] == slug]:
+			del self._chapters[key]
 
 
 class InMemoryProgressStore:
@@ -132,23 +176,57 @@ class MongoReaderStore:
 		return self._coll.find_one({"sub": sub}, _NO_ID)
 
 
+def _r2_text_store(settings: Settings) -> ChapterTextStore | None:
+	return ChapterTextStore() if r2_configured(settings) else None
+
+
 class MongoCatalogStore:
-	def __init__(self, settings: Settings) -> None:
+	"""Books in `bookd_books`; each book doc carries its chapter list (idx, title, words).
+
+	Chapter text lives in R2 when it's configured, at books/<slug>/<idx>.json.gz, and Mongo holds
+	nothing per chapter. Without R2, the text goes to `bookd_chapters`, zlib-packed, one doc per
+	chapter; `chapters_to_r2` moves it over to R2 later and empties that collection.
+	"""
+
+	def __init__(self, settings: Settings, text_store: ChapterTextStore | None = None) -> None:
 		from pymongo import ASCENDING
 
 		db = _mongo_db(settings.mongo_uri, settings.mongo_db)
 		self._books = db["bookd_books"]
 		self._chapters = db["bookd_chapters"]
 		self._books.create_index([("title", ASCENDING)])
-		self._chapters.create_index([("book", ASCENDING), ("idx", ASCENDING)], unique=True)
+		self._text = text_store if text_store is not None else _r2_text_store(settings)
+		if self._text is None:
+			# Only the Mongo fallback needs the collection: creating the index would create it.
+			self._chapters.create_index([("book", ASCENDING), ("idx", ASCENDING)], unique=True)
 
 	def upsert_book(self, doc: dict) -> None:
 		self._books.replace_one({"_id": doc["slug"]}, {"_id": doc["slug"], **doc}, upsert=True)
 
+	def _listed_idxs(self, slug: str) -> set[int]:
+		"""Chapter numbers the stored book doc lists: the ones with text in R2 when R2 is on."""
+		doc = self._books.find_one({"_id": slug}, {"chapters.idx": 1})
+		return {c["idx"] for c in (doc or {}).get("chapters", [])}
+
 	def replace_chapters(self, slug: str, chapters: list[dict]) -> None:
-		self._chapters.delete_many({"book": slug})
-		if chapters:
-			self._chapters.insert_many([{"book": slug, **c} for c in chapters])
+		if self._text is None:
+			self._chapters.delete_many({"book": slug})
+			if chapters:
+				self._chapters.insert_many([
+					{"book": slug, **{k: v for k, v in c.items() if k != "paragraphs"}, "z": _pack(c["paragraphs"])}
+					for c in chapters
+				])
+			return
+		# Runs before upsert_book, so the stored doc still lists the previous import's chapters.
+		old = self._listed_idxs(slug)
+		self._text.put_many(slug, [(c["idx"], c["paragraphs"]) for c in chapters])
+		self._chapters.delete_many({"book": slug})  # text this book may still have in Mongo
+		# A shorter re-import leaves R2 objects past the new last chapter.
+		self._delete_text(slug, old - {c["idx"] for c in chapters})
+
+	def _delete_text(self, slug: str, idxs: set[int]) -> None:
+		if idxs and self._text is not None:
+			self._text.delete_many(slug, sorted(idxs))
 
 	def set_cover(self, slug: str, url: str) -> None:
 		self._books.update_one({"_id": slug}, {"$set": {"cover_url": url}})
@@ -157,22 +235,93 @@ class MongoCatalogStore:
 		self._books.update_one({"_id": slug, "tracks.idx": idx}, {"$set": {"tracks.$.url": url}})
 
 	def books(self) -> list[dict]:
-		return list(self._books.find({}, _NO_ID).sort("title", 1))
+		"""Every book as a card: no chapter list, narration tracks or description."""
+		return list(self._books.find({}, {"_id": 0, **{k: 0 for k in _HEAVY}}).sort("title", 1))
 
 	def book(self, slug: str) -> dict | None:
 		return self._books.find_one({"_id": slug}, _NO_ID)
 
 	def chapter(self, slug: str, idx: int) -> dict | None:
-		return self._chapters.find_one({"book": slug, "idx": idx}, _NO_ID)
+		book = self._books.find_one({"_id": slug}, {"_id": 0, "chapters": {"$elemMatch": {"idx": idx}}})
+		listed = (book or {}).get("chapters") or []
+		if not listed:
+			return None
+		if self._text is not None:
+			try:
+				return {"book": slug, **listed[0], "paragraphs": self._text.get(slug, idx)}
+			except ChapterNotFound:
+				pass  # not moved to R2 yet: read it from Mongo below
+		doc = self._chapters.find_one({"book": slug, "idx": idx}, _NO_ID)
+		if doc is None:
+			_log.warning("bookd: %s lists chapter %s but no text is stored for it", slug, idx)
+			return None
+		return _unpack(doc)
 
-	def search(self, q: str, limit: int) -> list[dict]:
-		# A few dozen books: a case-insensitive scan is fine and needs no text index.
+	def search(self, q: str, limit: int, languages: list[str] | None = None) -> list[dict]:
+		# A few thousand small docs: a case-insensitive scan is fine and needs no text index.
 		rx = {"$regex": re.escape(q), "$options": "i"}
-		cur = self._books.find(
-			{"$or": [{"title": rx}, {"author": rx}, {"genres": rx}]},
-			{"_id": 0, "chapters": 0},
-		)
+		match: list[dict] = [{"title": rx}, {"author": rx}, {"genres": rx}]
+		if languages:
+			match.append({"language": {"$in": languages}})
+		cur = self._books.find({"$or": match}, {"_id": 0, **{k: 0 for k in _HEAVY}})
 		return list(cur.sort("title", 1).limit(limit))
+
+	# --- importer bookkeeping ---
+
+	def sources(self) -> dict[str, str]:
+		"""{slug: source} for every book stored."""
+		return {d["_id"]: d.get("source", "") for d in self._books.find({}, {"source": 1})}
+
+	def storage_bytes(self) -> int:
+		"""Data and index bytes across the whole cluster: what a small Atlas tier's quota counts."""
+		client = self._books.database.client
+		total = 0
+		for name in client.list_database_names():
+			if name in ("admin", "local", "config"):
+				continue
+			st = client[name].command("dbStats")
+			total += int(st.get("dataSize", 0)) + int(st.get("indexSize", 0))
+		return total
+
+	def update_book(self, slug: str, fields: dict) -> bool:
+		return self._books.update_one({"_id": slug}, {"$set": fields}).matched_count > 0
+
+	def delete_book(self, slug: str) -> None:
+		self._delete_text(slug, self._listed_idxs(slug))
+		self._chapters.delete_many({"book": slug})
+		self._books.delete_one({"_id": slug})
+
+	# --- moving text from Mongo to R2 (application.bookd.chapters_to_r2) ---
+
+	def books_with_text_in_mongo(self) -> list[str]:
+		return sorted(self._chapters.distinct("book", {"r2": {"$ne": True}}))
+
+	def move_text_to_r2(self, slug: str, dry_run: bool = False) -> tuple[int, int, int]:
+		"""Upload each of the book's chapters still held in Mongo, then delete its Mongo doc.
+
+		One chapter at a time, so a stopped run carries on where it left off. Docs marked `r2: true`
+		(left by an earlier version that kept a title-only doc per chapter) are deleted as they are.
+		Returns (moved, already in R2, bytes of text moved).
+		"""
+		if self._text is None and not dry_run:
+			raise RuntimeError("R2 isn't configured")
+		docs = list(self._chapters.find({"book": slug}, {"_id": 1, "idx": 1, "r2": 1, "z": 1, "paragraphs": 1}))
+		todo = [d for d in docs if not d.get("r2")]
+		done = [d["_id"] for d in docs if d.get("r2")]
+		size = sum(len(d["z"]) if "z" in d else len(_pack(d.get("paragraphs") or [])) for d in todo)
+		if dry_run:
+			return len(todo), len(done), size
+		if done:
+			self._chapters.delete_many({"_id": {"$in": done}})
+
+		def one(d: dict) -> None:
+			paragraphs = _unpack({k: v for k, v in d.items() if k != "_id"}).get("paragraphs") or []
+			self._text.put(slug, d["idx"], paragraphs)
+			self._chapters.delete_one({"_id": d["_id"]})
+
+		with ThreadPoolExecutor(max_workers=8) as pool:
+			list(pool.map(one, todo))
+		return len(todo), len(done), size
 
 
 class MongoProgressStore:

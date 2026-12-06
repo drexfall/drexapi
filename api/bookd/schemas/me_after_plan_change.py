@@ -1,5 +1,21 @@
+from typing import Literal
+
+from domain.bookd.tiers import TierId
+
+from api.bookd.schemas.base import CamelModel
 from api.bookd.schemas.me import Me
 
 
+class Checkout(CamelModel):
+	"""What the app's Razorpay Checkout modal opens with. The key secret never leaves drexapi."""
+	provider: Literal["razorpay"]
+	key_id: str
+	order_id: str
+	# in the currency's minor unit (paise for INR)
+	amount: int
+	currency: str
+	tier: TierId
+
+
 class MeAfterPlanChange(Me):
-	checkout_url: str | None
+	checkout: Checkout | None

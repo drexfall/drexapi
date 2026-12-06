@@ -6,3 +6,4 @@ class ChapterBook(CamelModel):
 	title: str
 	author: str
 	chapter_count: int
+	language: str = "en"
