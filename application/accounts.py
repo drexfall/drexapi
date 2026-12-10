@@ -75,13 +75,6 @@ class Accounts(Application):
 		self.save(profile)
 		return readmodel.get_profile_store().get_by_sub(sub)
 
-	def set_admin(self, sub: str, is_admin: bool) -> dict:
-		doc = self._require(sub)
-		profile = self.repository.get(UUID(doc["id"]))
-		profile.set_admin(is_admin)
-		self.save(profile)
-		return readmodel.get_profile_store().get_by_sub(sub)
-
 	def delete(self, sub: str) -> None:
 		doc = readmodel.get_profile_store().get_by_sub(sub)
 		if not doc:
@@ -116,7 +109,6 @@ class ProfileReadModel(ProcessApplication):
 				"avatar_url": "",
 				"links": {},
 				"is_public": False,
-				"is_admin": False,
 				"email_verified": domain_event.email_verified,
 				"created_at": ts,
 				"updated_at": ts,
@@ -139,13 +131,6 @@ class ProfileReadModel(ProcessApplication):
 		}
 		fields["updated_at"] = domain_event.timestamp.isoformat()
 		readmodel.get_profile_store().patch(str(domain_event.originator_id), fields)
-
-	@policy.register
-	def _admin(self, domain_event: UserProfile.AdminSet, processing_event):
-		readmodel.get_profile_store().patch(
-			str(domain_event.originator_id),
-			{"is_admin": domain_event.is_admin, "updated_at": domain_event.timestamp.isoformat()},
-		)
 
 	@policy.register
 	def _deleted(self, domain_event: UserProfile.Deleted, processing_event):

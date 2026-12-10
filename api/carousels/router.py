@@ -16,7 +16,8 @@ from application.carousels.pipeline import (
 from infrastructure.persistence.carousels import get_carousel_store
 from application.carousels.system import get_carousels_app
 from infrastructure.config import Settings, get_settings
-from api.deps import Principal, require_admin
+from api.deps import Principal, require_permission
+from api.permissions import CAROUSELS_ADMIN
 from api.carousels.schemas import (
 	CarouselDetail,
 	CarouselListItem,
@@ -26,6 +27,7 @@ from api.carousels.schemas import (
 )
 
 router = APIRouter(tags=["carousels"])
+require_admin = require_permission(CAROUSELS_ADMIN)
 
 # Injectable adapters — env-selected (real WeasyPrint/ImageKit/Meta when configured,
 # else placeholder LocalRenderer / FakePublisher). Override in tests via setters.

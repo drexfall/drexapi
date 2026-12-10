@@ -1,9 +1,11 @@
+from dataclasses import replace
+
 from fastapi import Depends, Header, HTTPException, status
 
 from infrastructure.auth0.tokens import Auth0Error, Principal, verify_token
 from infrastructure.config import Settings, get_settings
 
-__all__ = ["Principal", "optional_principal", "require_admin", "require_principal"]
+__all__ = ["Principal", "optional_principal", "require_permission", "require_principal"]
 
 
 def require_principal(
@@ -27,20 +29,18 @@ def require_principal(
         )
     except ProvisioningError as exc:
         raise HTTPException(status.HTTP_403_FORBIDDEN, str(exc))
-    return Principal(
-        sub=base.sub,
-        email=base.email,
-        email_verified=base.email_verified,
-        raw=base.raw,
-        is_admin=bool(doc.get("is_admin")),
-        username=doc.get("username", ""),
-    )
+    return replace(base, username=doc.get("username", ""))
 
 
-def require_admin(principal: "Principal" = Depends(require_principal)) -> "Principal":
-    if not principal.is_admin:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "Platform admin required")
-    return principal
+def require_permission(permission: str):
+    """A dependency that lets through only callers whose token grants `permission` (Auth0 RBAC)."""
+
+    def check(principal: Principal = Depends(require_principal)) -> Principal:
+        if not principal.can(permission):
+            raise HTTPException(status.HTTP_403_FORBIDDEN, f"Needs the {permission} permission")
+        return principal
+
+    return check
 
 
 def optional_principal(
@@ -61,9 +61,6 @@ def optional_principal(
 		doc = get_accounts_app().provision(
 			sub=base.sub, email=base.email, email_verified=base.email_verified
 		)
-		return Principal(
-			sub=base.sub, email=base.email, email_verified=base.email_verified,
-			raw=base.raw, is_admin=bool(doc.get("is_admin")), username=doc.get("username", ""),
-		)
+		return replace(base, username=doc.get("username", ""))
 	except Exception:
 		return base

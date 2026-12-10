@@ -7,12 +7,14 @@ from infrastructure.persistence.trackistor import (
 	get_notification_store,
 )
 from api.trackistor.dependencies import trackistor_ready
-from api.deps import Principal, require_admin, require_principal
+from api.deps import Principal, require_permission, require_principal
+from api.permissions import TRACKISTOR_ADMIN
 
 
 
 
 router = APIRouter(prefix="/trackistor", tags=["trackistor"], dependencies=[Depends(trackistor_ready)])
+require_admin = require_permission(TRACKISTOR_ADMIN)
 
 
 @router.get("/sites")

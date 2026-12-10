@@ -66,7 +66,7 @@ class Auth0TokenVerifier(TokenVerifier):
                 "iss": base.raw.get("iss"),
                 "email": base.email,
                 "email_verified": base.email_verified,
-                "is_admin": bool(doc.get("is_admin")),
+                "permissions": sorted(base.permissions),
                 "username": doc.get("username", ""),
             },
         )
@@ -82,7 +82,7 @@ def _principal() -> Principal:
         email=claims.get("email", ""),
         email_verified=bool(claims.get("email_verified")),
         raw=claims,
-        is_admin=bool(claims.get("is_admin")),
+        permissions=frozenset(claims.get("permissions") or ()),
         username=claims.get("username", ""),
     )
 

@@ -13,6 +13,7 @@ from fastapi import (
 )
 
 from api.deps import Principal, optional_principal, require_principal
+from api.permissions import PLATFORM_ADMIN
 from api.uploads import MB, read_limited
 from api.forms import dependencies as handlers
 from api.forms.schemas.create import FormCreate
@@ -44,7 +45,7 @@ MAX_IMAGE_BYTES = 10 * MB
 
 def _check_project(project_id: str, principal: Principal, minimum: str) -> None:
     """404 unless the caller is a project member (no leaking which projects exist), 403 if the role is too low."""
-    if principal.is_admin:
+    if principal.can(PLATFORM_ADMIN):
         return
     store = readmodel.get_read_store()
     role = store.get_role(project_id, principal.sub) if store.get(project_id) else None
@@ -61,7 +62,7 @@ def _form_or_404(fid: UUID, principal: Principal, minimum: str = VIEWER) -> dict
     doc = handlers.get_form()(GetForm(fid))
     if not doc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Form not found")
-    if principal.is_admin:
+    if principal.can(PLATFORM_ADMIN):
         return doc
     role = readmodel.get_read_store().get_role(doc["project_id"], principal.sub)
     if role is None:
@@ -83,12 +84,9 @@ def list_forms(
     if project_id is not None:
         _check_project(str(project_id), principal, VIEWER)
         return handlers.list_project_forms()(ListProjectForms(str(project_id), limit, skip))
-    pids = (
-        []
-        if principal.is_admin
-        else readmodel.get_read_store().project_ids_for_member(principal.sub)
-    )
-    return handlers.list_forms()(ListForms(pids, principal.is_admin, limit, skip))
+    see_all = principal.can(PLATFORM_ADMIN)
+    pids = [] if see_all else readmodel.get_read_store().project_ids_for_member(principal.sub)
+    return handlers.list_forms()(ListForms(pids, see_all, limit, skip))
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)

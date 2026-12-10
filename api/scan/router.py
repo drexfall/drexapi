@@ -6,6 +6,7 @@ from fastapi.responses import RedirectResponse
 from application.scan import get_scan_app
 from infrastructure.persistence.scan import get_scan_store
 from api.deps import Principal, require_principal
+from api.permissions import PLATFORM_ADMIN
 from api.scan.schemas import ScanCreate, ScanPatch
 from api.scan.schemas.target_url import is_web_url
 
@@ -16,7 +17,7 @@ public = APIRouter(prefix="/scan", tags=["scan"])
 
 def _owned_by_code(code_id: str, principal: Principal) -> dict:
 	doc = get_scan_store().get_by_code(code_id)
-	if not doc or (not principal.is_admin and doc["owner_id"] != principal.sub):
+	if not doc or (not principal.can(PLATFORM_ADMIN) and doc["owner_id"] != principal.sub):
 		raise HTTPException(status.HTTP_404_NOT_FOUND, "Code not found")
 	return doc
 
@@ -24,7 +25,7 @@ def _owned_by_code(code_id: str, principal: Principal) -> dict:
 @crud.get("")
 def list_codes(principal: Principal = Depends(require_principal),
 			   limit: int = Query(50, ge=1, le=500), skip: int = Query(0, ge=0)):
-	return get_scan_store().list_for(principal.sub, principal.is_admin, limit, skip)
+	return get_scan_store().list_for(principal.sub, principal.can(PLATFORM_ADMIN), limit, skip)
 
 
 @crud.post("", status_code=status.HTTP_201_CREATED)

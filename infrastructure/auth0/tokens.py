@@ -24,8 +24,19 @@ class Principal:
     email: str
     email_verified: bool
     raw: dict[str, Any]
-    is_admin: bool = False
+    # from the access token's `permissions` claim: Auth0 RBAC, see api/permissions.py
+    permissions: frozenset[str] = frozenset()
     username: str = ""
+
+    def can(self, permission: str) -> bool:
+        return permission in self.permissions
+
+
+def _permissions(payload: dict[str, Any]) -> frozenset[str]:
+    perms = payload.get("permissions")
+    if not isinstance(perms, list):
+        return frozenset()
+    return frozenset(p for p in perms if isinstance(p, str))
 
 
 class _JWKSCache:
@@ -185,4 +196,10 @@ def verify_token(token: str, settings: Settings) -> Principal:
     if not email:
         email, email_verified = _cached_userinfo_email(token, payload, settings)
 
-    return Principal(sub=sub, email=email, email_verified=email_verified, raw=payload)
+    return Principal(
+        sub=sub,
+        email=email,
+        email_verified=email_verified,
+        raw=payload,
+        permissions=_permissions(payload),
+    )

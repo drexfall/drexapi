@@ -10,10 +10,12 @@ from infrastructure.forms.persistence.stores import get_form_store, get_submissi
 from application.projects.service import CommandError, ProjectNotFound
 from infrastructure.persistence.projects import get_read_store as get_projects_store
 from application.projects.system import get_projects_app
-from api.deps import Principal, require_admin
+from api.deps import Principal, require_permission
+from api.permissions import PLATFORM_ADMIN
 from api.admin.schemas import AdminUserPatch, RoleAssign
 
 router = APIRouter(prefix="/admin", tags=["admin"])
+require_admin = require_permission(PLATFORM_ADMIN)
 log = logging.getLogger(__name__)
 
 
@@ -85,12 +87,9 @@ def patch_user(
     doc = get_profile_store().get_by_username(username)
     if not doc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "User not found")
-    app = get_accounts_app()
     changes = body.model_dump(exclude_unset=True)
-    if "is_admin" in changes:
-        app.set_admin(doc["sub"], changes.pop("is_admin"))
     if changes:
-        app.update_profile(doc["sub"], changes)
+        get_accounts_app().update_profile(doc["sub"], changes)
     return get_profile_store().get_by_username(username)
 
 

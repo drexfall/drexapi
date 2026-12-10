@@ -36,6 +36,8 @@ class UserProfile(Aggregate):
 			if changes.get(key) is not None:
 				setattr(self, key, changes[key])
 
+	# Legacy: admin now comes from Auth0 permissions and nothing records this any more. It stays so
+	# that profiles with stored AdminSet events still load.
 	@event("AdminSet")
 	def set_admin(self, is_admin: bool) -> None:
 		self.is_admin = is_admin
