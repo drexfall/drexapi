@@ -81,6 +81,27 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("RAZORPAY_KEY_SECRET", "RAZORPAY_SECRET"),
     )
 
+    # --- bookd ---
+    # Browser origins allowed to call /bookd (comma-separated; * for any; `private` for localhost
+    # and local-network addresses on any port, for testing). Requests without an Origin header (the
+    # phone apps, servers) aren't affected: this keeps other websites out, not other programs.
+    bookd_origins: str = (
+        "https://bookd.drexfall.com,http://localhost:8081,http://127.0.0.1:8081"
+    )
+    # Request header that carries the reader's country (ISO 3166 alpha-2). Cloudflare's proxy
+    # sets CF-IPCountry; without it every reader's country is unknown.
+    bookd_country_header: str = "CF-IPCountry"
+    # Whether a reader whose country is unknown may open books with a country rule.
+    bookd_unknown_country_allowed: bool = True
+    # Salt for the pseudonymous reader ids in usage events. Set it in production; changing it
+    # makes earlier events count as other readers.
+    bookd_events_salt: str = "bookd-dev-salt"
+    # Usage events are deleted after this many days.
+    bookd_events_days: int = 400
+
+    def bookd_origin_list(self) -> list[str]:
+        return [o.strip().rstrip("/") for o in self.bookd_origins.split(",") if o.strip()]
+
     def cors_origin_list(self) -> list[str]:
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
 
