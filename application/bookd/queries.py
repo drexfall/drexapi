@@ -3,9 +3,16 @@ import threading
 import time
 import zlib
 
+from datetime import datetime, timezone
+
+from application.bookd import plans, reviews
+from application.bookd.goodreads import CatalogIndex
+from application.bookd.visibility import available, tag_slug, tags_of
 from domain.bookd import languages
 from domain.bookd.tiers import (
+    TIERS,
     Access,
+    cap_period,
     chapter_lock,
     monthly_unlocks,
     narration_lock,
@@ -13,7 +20,12 @@ from domain.bookd.tiers import (
     unlock_period,
 )
 from infrastructure.bookd.media import playable_url
-from infrastructure.persistence.bookd import get_catalog_store, get_progress_store
+from infrastructure.persistence.bookd import (
+    get_catalog_store,
+    get_progress_store,
+    get_review_store,
+)
+from infrastructure.persistence.bookd_social import get_lend_store
 
 GENRE_ROWS = [
     "Classics",
@@ -54,6 +66,56 @@ def _books() -> list[dict]:
         return books
 
 
+# Lookups built from the card list, rebuilt when it is reloaded.
+_by_slug_cache: tuple[list[dict] | None, dict[str, dict]] = (None, {})
+_index_cache: tuple[list[dict] | None, CatalogIndex | None] = (None, None)
+
+
+def _books_by_slug() -> dict[str, dict]:
+    global _by_slug_cache
+    books = _books()
+    with _books_lock:
+        if _by_slug_cache[0] is not books:
+            _by_slug_cache = (books, {b["slug"]: b for b in books})
+        return _by_slug_cache[1]
+
+
+def catalog_index() -> CatalogIndex:
+    """The catalog by title, for matching a Goodreads export."""
+    global _index_cache
+    books = _books()
+    with _books_lock:
+        if _index_cache[0] is not books or _index_cache[1] is None:
+            _index_cache = (books, CatalogIndex([b for b in books if not b.get("disabled")]))
+        return _index_cache[1]
+
+
+_tags_cache: tuple[list[dict] | None, dict[str, tuple[str, list[dict]]]] = (None, {})
+
+
+def _tag_index() -> dict[str, tuple[str, list[dict]]]:
+    """{tag slug: (tag name, its books)} over books that aren't switched off."""
+    global _tags_cache
+    books = _books()
+    with _books_lock:
+        if _tags_cache[0] is not books:
+            idx: dict[str, tuple[str, list[dict]]] = {}
+            for b in books:
+                if b.get("disabled"):
+                    continue
+                for t in tags_of(b):
+                    idx.setdefault(tag_slug(t), (t, []))[1].append(b)
+            _tags_cache = (books, idx)
+        return _tags_cache[1]
+
+
+def refresh_books() -> None:
+    """Reload the card list on the next read: an admin changed a book."""
+    global _books_cache
+    with _books_lock:
+        _books_cache = (0.0, [])
+
+
 def _row_id(kind: str, name: str) -> str:
     """"Science Fiction" -> "genre-science-fiction"; "Children's" -> "genre-childrens"."""
     slug = name.lower().replace("&", "and").replace("'", "")
@@ -70,37 +132,74 @@ def _shelf(books: list[dict], key: str, day: int) -> list[dict]:
 
 
 def access_for(reader: dict | None, book: str) -> Access:
+    """What the member may open of `book` now: their effective plan (expiry and family counted),
+    plus a book unlocked this month or lent to them."""
     if reader is None:
         return Access(tier=None)
-    # Read models written before Peach / Navy / Gold may hold old tier ids.
-    tier = tier_id(reader["tier"])
+    tier = plans.tier_of(reader) or "peach"
     used = reader["unlocks"].get(unlock_period(), [])
-    return Access(tier=tier, unlocked=book in used, unlocks_used=len(used))
+    unlocked = book in used
+    if not unlocked and TIERS[tier].chapters is not None:
+        unlocked = get_lend_store().active_for(
+            reader["sub"], book, datetime.now(timezone.utc).isoformat()
+        )
+    return Access(tier=tier, unlocked=unlocked, unlocks_used=len(used))
 
 
 def usage_for(reader: dict) -> dict:
     period = unlock_period()
-    allowed = monthly_unlocks(reader["tier"])
+    e = plans.effective(reader)
+    tier = e.tier if e else tier_id(reader["tier"])
+    allowed = monthly_unlocks(tier)
+    year = cap_period()
     return {
         "period": period,
         "unlocks_used": 0 if allowed == 0 else len(reader["unlocks"].get(period, [])),
         "unlocks_allowed": allowed,
+        "lends_used": get_lend_store().count_period(reader["sub"], period),
+        "lends_allowed": TIERS[tier].lends,
+        "books_this_year": len(reader["unlocks"].get(year, [])) if e and e.yearly_cap else None,
+        "yearly_cap": e.yearly_cap if e else None,
+    }
+
+
+def own_author(reader: dict) -> dict | None:
+    a = reader.get("author")
+    if not a:
+        return None
+    return {
+        "enabled": bool(a.get("enabled")),
+        "pen_name": a.get("pen_name") or "",
+        "bio": a.get("bio", ""),
+        "links": a.get("links", []),
+        "since": a.get("since"),
     }
 
 
 def me(
     *, user_id: str, email: str | None, name: str, reader: dict,
-    avatar_url: str | None = None, username: str | None = None,
+    avatar_url: str | None = None, username: str | None = None, is_admin: bool = False,
 ) -> dict:
+    e = plans.effective(reader)
     return {
         "user": {
             "id": user_id,
             "email": email or None,
             "name": name,
-            "tier": tier_id(reader["tier"]),
+            # what they get now: a lapsed plan shows Peach, a family member shows Gold
+            "tier": e.tier,
+            # what they bought
+            "own_tier": e.own_tier,
+            "term": e.term,
             "renews_at": reader["renews_at"],
+            "expired": e.expired,
+            "via_family": e.via_family,
             "avatar_url": avatar_url or None,
             "username": username or None,
+            "is_admin": is_admin,
+            "adult_confirmed": bool(reader.get("adult_confirmed_at")),
+            "profile_public": bool(reader.get("profile_public")),
+            "author": own_author(reader),
         },
         "usage": usage_for(reader),
     }
@@ -116,6 +215,7 @@ def card(b: dict) -> dict:
         "genres": b.get("genres", []),
         "has_narration": bool(b.get("has_narration")),
         "language": b.get("language") or "en",
+        "tags": tags_of(b),
     }
 
 
@@ -133,8 +233,8 @@ def progress_doc(p: dict, chapter_count: int) -> dict:
     }
 
 
-def catalog(reader: dict | None) -> dict:
-    books = _books()
+def catalog(reader: dict | None, country: str | None = None) -> dict:
+    books = [b for b in _books() if available(b, country)]
     by_slug = {b["slug"]: b for b in books}
     featured = [b for b in books if b.get("featured")]
     # Same hero all day, a different one tomorrow.
@@ -193,20 +293,47 @@ def catalog(reader: dict | None) -> dict:
     }
 
 
-def search(q: str) -> dict:
+def search(q: str, country: str | None = None) -> dict:
     # Long enough for any title or author.
     q = q.strip()[:100]
     if not q:
         return {"results": []}
     langs = languages.codes_matching(q)
-    return {"results": [card(b) for b in get_catalog_store().search(q, SEARCH_LIMIT, langs or None)]}
+    found = get_catalog_store().search(q, SEARCH_LIMIT * 2, langs or None)
+    return {"results": [card(b) for b in found if available(b, country)][:SEARCH_LIMIT]}
 
 
-def book_detail(slug: str, reader: dict | None) -> dict | None:
-    try:
-        b = get_catalog_store().book(slug)
-    except Exception as e:
-        return e
+# --- tags ---
+
+TAG_PAGE = 40
+
+
+def popular_tags(limit: int = 60) -> dict:
+    """The tags with the most books, for Search's browse chips."""
+    rows = sorted(_tag_index().items(), key=lambda kv: (-len(kv[1][1]), kv[1][0]))[:limit]
+    return {"tags": [{"slug": k, "name": name, "count": len(books)} for k, (name, books) in rows]}
+
+
+def tag_books(slug: str, country: str | None, offset: int, limit: int) -> dict | None:
+    hit = _tag_index().get(slug)
+    if hit is None:
+        return None
+    name, books = hit
+    shown = [b for b in books if available(b, country)]
+    # Books with covers first, then by title.
+    shown.sort(key=lambda b: (not b.get("cover_url"), b["title"]))
+    page = shown[offset : offset + limit]
+    return {
+        "slug": slug,
+        "name": name,
+        "total": len(shown),
+        "books": [card(b) for b in page],
+        "next_offset": offset + limit if offset + limit < len(shown) else None,
+    }
+
+
+def book_detail(slug: str, reader: dict | None, b: dict | None = None) -> dict | None:
+    b = b or get_catalog_store().book(slug)
     if not b:
         return None
     access = access_for(reader, slug)
@@ -236,6 +363,9 @@ def book_detail(slug: str, reader: dict | None) -> dict | None:
         and any(i["book"] == slug for i in reader["my_list"]),
         "unlocked": access.unlocked,
         "progress": progress_doc(prog, b.get("chapter_count", 0)) if prog else None,
+        "rating": get_review_store().summary(slug),
+        "rights": b.get("rights"),
+        "author_username": b.get("author_username"),
     }
 
 
@@ -246,3 +376,42 @@ def book_exists(slug: str) -> bool:
 def chapter_count(slug: str) -> int | None:
     b = get_catalog_store().book(slug)
     return None if b is None else b.get("chapter_count", 0)
+
+
+# --- reviews ---
+
+
+def book_reviews(slug: str, viewer_sub: str | None, offset: int, limit: int) -> dict:
+    """A book's star summary, the viewer's own review, then everyone else's written reviews,
+    newest first, a page at a time."""
+    store = get_review_store()
+    page = store.for_book(slug, offset, limit + 1, exclude_sub=viewer_sub)
+    mine = store.get(viewer_sub, slug) if viewer_sub else None
+    return {
+        "summary": store.summary(slug),
+        "mine": reviews.public(mine, viewer_sub) if mine else None,
+        "reviews": [reviews.public(d, viewer_sub) for d in page[:limit]],
+        "next_offset": offset + limit if len(page) > limit else None,
+    }
+
+
+def card_of(slug: str) -> dict | None:
+    b = _books_by_slug().get(slug)
+    return card(b) if b else None
+
+
+def my_reviews(sub: str, offset: int, limit: int) -> dict:
+    """Every review and rating the member wrote, newest first, each with its book's card.
+    Reviews of books since taken out of the catalog are left out."""
+    store = get_review_store()
+    page = store.by_sub(sub, offset, limit + 1)
+    by_slug = _books_by_slug()
+    return {
+        "total": store.count_by_sub(sub),
+        "reviews": [
+            {**reviews.public(d, sub), "book": card(by_slug[d["book"]])}
+            for d in page[:limit]
+            if d["book"] in by_slug
+        ],
+        "next_offset": offset + limit if len(page) > limit else None,
+    }
