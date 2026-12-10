@@ -1,21 +1,32 @@
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+import ipaddress
+import re
+from urllib.parse import urlsplit
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 
 from api.bookd import schemas as s
 from api.deps import Principal, require_principal
+from api.permissions import BOOKD_ADMIN
 from application.accounts import get_accounts_app
-from application.bookd import queries
+from application.bookd import epub_export, goodreads, queries, reviews, studio
+from application.bookd import plans as plan_rules
+from application.bookd.visibility import available, country_from, geo_allows, tags_of
 from application.bookd.service import (
     Bookd,
     PaymentRejected,
     PaymentUnavailable,
+    PlanRefused,
     UnlockRefused,
     billing,
     get_bookd_app,
 )
 from domain.bookd.tiers import (
     GUEST_CHAPTERS,
+    LEND_CLAIM_DAYS,
+    LEND_DAYS,
+    LIFETIME_YEARLY_BOOKS,
     SUGGESTED_TIER,
     TIERS,
     chapter_lock,
@@ -23,16 +34,24 @@ from domain.bookd.tiers import (
 )
 from infrastructure.config import Settings, get_settings
 from infrastructure.persistence.bookd import get_catalog_store, get_newsletter_store
+from infrastructure.persistence.bookd_ops import get_event_store, get_message_store, reader_uid
+from infrastructure.ratelimit import RateLimited, limiter
 
 PREFIX = "/bookd"
 
 
 class BookdError(Exception):
     def __init__(
-        self, status_code: int, error: str, message: str, reason: str | None = None
+        self,
+        status_code: int,
+        error: str,
+        message: str,
+        reason: str | None = None,
+        headers: dict[str, str] | None = None,
     ):
         super().__init__(message)
         self.status_code = status_code
+        self.headers = headers
         self.body = {
             "error": error,
             "message": message,
@@ -41,7 +60,72 @@ class BookdError(Exception):
 
 
 async def bookd_error_handler(_request: Request, exc: BookdError) -> JSONResponse:
-    return JSONResponse(exc.body, status_code=exc.status_code)
+    return JSONResponse(exc.body, status_code=exc.status_code, headers=exc.headers)
+
+
+def _private_origin(origin: str) -> bool:
+    """http(s)://localhost, or a loopback, private-network or Tailscale (100.64/10) address, any port."""
+    host = urlsplit(origin).hostname or ""
+    if host == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip.is_loopback or ip.is_private or ip in ipaddress.ip_network("100.64.0.0/10")
+
+
+async def bookd_origin_guard(request: Request, call_next):
+    """Browsers on other websites may not call /bookd (Settings.bookd_origins; the word `private`
+    there also lets in localhost and local-network addresses, for testing on phones). Requests that
+    carry no Origin, the phone apps' and servers', pass: this is no lock against other programs."""
+    path = request.url.path
+    if path == PREFIX or path.startswith(PREFIX + "/"):
+        origin = (request.headers.get("origin") or "").rstrip("/")
+        allowed = get_settings().bookd_origin_list()
+        ok = origin in allowed or ("private" in allowed and _private_origin(origin))
+        if origin and "*" not in allowed and not ok:
+            return JSONResponse(
+                {"error": "forbidden_origin", "message": "This website can't use the bookd API."},
+                status_code=403,
+            )
+    return await call_next(request)
+
+
+# --- where a request comes from ---
+
+
+def client_ip(request: Request) -> str:
+    """Cloudflare's view of the client when the API sits behind it, else uvicorn's (which reads
+    X-Forwarded-For with --proxy-headers)."""
+    return (
+        request.headers.get("cf-connecting-ip")
+        or (request.client.host if request.client else "")
+        or "unknown"
+    )
+
+
+def request_country(request: Request) -> str | None:
+    return country_from(request.headers.get(get_settings().bookd_country_header))
+
+
+def rate_limit(name: str, who: str, limit: int, window: float) -> None:
+    """At most `limit` calls of `name` by `who` in `window` seconds, else 429."""
+    try:
+        limiter.hit(f"{name}:{who}", limit, window)
+    except RateLimited as exc:
+        wait = exc.retry_after
+        when = f"{wait} seconds" if wait < 120 else f"{round(wait / 60)} minutes"
+        raise BookdError(
+            429,
+            "rate_limited",
+            f"That's a lot of requests. Try again in {when}.",
+            headers={"Retry-After": str(wait)},
+        )
+
+
+def _who(request: Request, p: Principal | None) -> str:
+    return f"sub:{p.sub}" if p else f"ip:{client_ip(request)}"
 
 
 def bookd_validation_handler(default):
@@ -62,6 +146,34 @@ def bookd_validation_handler(default):
 
 def _not_found() -> BookdError:
     return BookdError(404, "not_found", "That book isn't in the catalog.")
+
+
+def count_against_cap(app: Bookd, reader: dict | None, slug: str) -> None:
+    """A Lifetime member opening a book past the free chapters counts it against the year's cap
+    (once a year per book); 403 limit_reached at the cap."""
+    e = plan_rules.effective(reader)
+    if not e or not e.yearly_cap:
+        return
+    try:
+        app.count_book(reader["sub"], slug, e.yearly_cap)
+    except UnlockRefused:
+        raise BookdError(
+            403,
+            "locked",
+            f"You've opened {e.yearly_cap} books this year: Lifetime's fair-use limit. It resets on 1 January.",
+            "limit_reached",
+        )
+
+
+def open_book(slug: str, request: Request, p: Principal | None) -> dict:
+    """The stored book, if this reader may open it: 404 when it's not in the catalog or switched
+    off (admins still see those), 451 when it isn't available in their country."""
+    b = get_catalog_store().book(slug)
+    if not b or (b.get("disabled") and not (p and p.can(BOOKD_ADMIN))):
+        raise _not_found()
+    if not geo_allows(b, request_country(request)) and not (p and p.can(BOOKD_ADMIN)):
+        raise BookdError(451, "unavailable_in_region", "This book isn't available where you are.")
+    return b
 
 
 # --- who is asking ---
@@ -105,6 +217,19 @@ def _reader(p: Principal | None, app: Bookd) -> dict | None:
     return app.ensure(p.sub) if p else None
 
 
+def _reviewer(p: Principal) -> dict:
+    """How the member appears beside their reviews, which anyone can read. Only names they chose
+    for their drexapi profile: Auth0's `name` is often their email address."""
+    profile = get_accounts_app().get_by_sub(p.sub) or {}
+    username = profile.get("username") or p.username or None
+    names = [profile.get("display_name"), username]
+    return {
+        "name": next((n for n in names if n and "@" not in n), None) or "Reader",
+        "username": username,
+        "avatar_url": profile.get("avatar_url") or None,
+    }
+
+
 def _me(p: Principal, reader: dict) -> dict:
     profile = get_accounts_app().get_by_sub(p.sub) or {}
     ns = get_settings().auth0_claims_namespace
@@ -123,6 +248,7 @@ def _me(p: Principal, reader: dict) -> dict:
         reader=reader,
         avatar_url=profile.get("avatar_url"),
         username=profile.get("username") or p.username,
+        is_admin=p.can(BOOKD_ADMIN),
     )
 
 
@@ -137,8 +263,12 @@ def plans():
     """The plans on sale, in order, with what a visitor without an account gets."""
     return {
         "plans": [t.doc() for t in TIERS.values()],
+        "offers": plan_rules.offers(),
         "guest_chapters": GUEST_CHAPTERS,
         "suggested": SUGGESTED_TIER,
+        "lifetime_yearly_books": LIFETIME_YEARLY_BOOKS,
+        "lend_days": LEND_DAYS,
+        "lend_claim_days": LEND_CLAIM_DAYS,
     }
 
 
@@ -146,9 +276,10 @@ def plans():
 
 
 @router.post("/newsletter", response_model=s.Ok, responses={400: {"model": s.ApiError}})
-def newsletter(body: s.NewsletterIn):
+def newsletter(body: s.NewsletterIn, request: Request):
     """Add an address to the newsletter list. The same answer whether or not it was
     already on it, so the form can't be used to find out who is."""
+    rate_limit("newsletter", f"ip:{client_ip(request)}", 10, 3600)
     get_newsletter_store().subscribe(body.email.lower(), body.source)
     return {"ok": True}
 
@@ -157,25 +288,49 @@ def newsletter(body: s.NewsletterIn):
 
 
 @router.get("/catalog", response_model=s.Catalog)
-def catalog(p: Principal | None = Depends(maybe_member), app: Bookd = Depends(_app)):
-    return queries.catalog(_reader(p, app))
+def catalog(
+    request: Request,
+    p: Principal | None = Depends(maybe_member),
+    app: Bookd = Depends(_app),
+):
+    return queries.catalog(_reader(p, app), request_country(request))
 
 
 @router.get("/search", response_model=s.SearchResults)
-def search(q: str = ""):
-    return queries.search(q)
+def search(request: Request, q: str = ""):
+    return queries.search(q, request_country(request))
+
+
+@router.get("/tags", response_model=s.Tags)
+def tags():
+    """The tags with the most books."""
+    return queries.popular_tags()
+
+
+@router.get("/tags/{slug}", response_model=s.TagBooks, responses={404: {"model": s.ApiError}})
+def tag_books(
+    slug: str,
+    request: Request,
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=queries.TAG_PAGE, ge=1, le=100),
+):
+    page = queries.tag_books(slug, request_country(request), offset, limit)
+    if page is None:
+        raise BookdError(404, "not_found", "No book has that tag.")
+    return page
 
 
 @router.get(
     "/books/{slug}", response_model=s.BookDetail, responses={404: {"model": s.ApiError}}
 )
 def book(
-    slug: str, p: Principal | None = Depends(maybe_member), app: Bookd = Depends(_app)
+    slug: str,
+    request: Request,
+    p: Principal | None = Depends(maybe_member),
+    app: Bookd = Depends(_app),
 ):
-    detail = queries.book_detail(slug, _reader(p, app))
-    if detail is None:
-        raise _not_found()
-    return detail
+    b = open_book(slug, request, p)
+    return queries.book_detail(slug, _reader(p, app), b)
 
 
 @router.get(
@@ -190,18 +345,20 @@ def book(
 def chapter(
     slug: str,
     idx: str,
+    request: Request,
     p: Principal | None = Depends(maybe_member),
     app: Bookd = Depends(_app),
 ):
     if not idx.isdigit():
         raise BookdError(400, "bad_index", "Chapter numbers start at 0.")
     n = int(idx)
-    b = get_catalog_store().book(slug)
-    if not b:
-        raise _not_found()
-    lock = chapter_lock(queries.access_for(_reader(p, app), slug), n)
+    b = open_book(slug, request, p)
+    reader = _reader(p, app)
+    lock = chapter_lock(queries.access_for(reader, slug), n)
     if lock:
         raise BookdError(403, "locked", "This chapter is locked.", lock)
+    if n >= (TIERS["peach"].chapters or 0):
+        count_against_cap(app, reader, slug)
     c = get_catalog_store().chapter(slug, n)
     if not c:
         raise BookdError(404, "not_found", "This book doesn't have that chapter.")
@@ -212,10 +369,13 @@ def chapter(
             "author": b["author"],
             "chapter_count": b.get("chapter_count", 0),
             "language": b.get("language") or "en",
+            "paper": b.get("paper"),
         },
         "idx": c["idx"],
         "title": c["title"],
         "paragraphs": c["paragraphs"],
+        "format": c.get("format"),
+        "paper": next((x.get("paper") for x in b.get("chapters", []) if x.get("idx") == n), None),
     }
 
 
@@ -227,7 +387,7 @@ def chapter(
 def unlock(slug: str, p: Principal = Depends(member), app: Bookd = Depends(_app)):
     """Spend one of the month's unlocks on a book. No plan sells unlocks now: plans that open
     every chapter answer unlocked, the others are told to upgrade."""
-    tier = app.ensure(p.sub)["tier"]
+    tier = plan_rules.tier_of(app.ensure(p.sub)) or "peach"
     allowed = monthly_unlocks(tier)
     if allowed is None:
         return {"unlocked": True, "unlocks_used": 0, "unlocks_allowed": None}
@@ -265,15 +425,16 @@ def get_me(p: Principal = Depends(member), app: Bookd = Depends(_app)):
 def erase_me(p: Principal = Depends(member), app: Bookd = Depends(_app)):
     """Deletes the member's bookd data: plan, list, progress, unlocks. Their
     drexapi profile and Auth0 login stay (DELETE /account/me/delete removes those).
-    Store rules (Google Play, Apple) require an in-app way to do this."""
+    Store rules (Google Play, Apple) require an in-app way to do this. An author's manuscripts
+    and published books go too."""
+    studio.erase_owner(p.sub)
     app.erase(p.sub)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.put("/me/list/{slug}", response_model=s.ListState)
-def list_add(slug: str, p: Principal = Depends(member), app: Bookd = Depends(_app)):
-    if not queries.book_exists(slug):
-        raise _not_found()
+def list_add(slug: str, request: Request, p: Principal = Depends(member), app: Bookd = Depends(_app)):
+    open_book(slug, request, p)
     app.add_to_list(p.sub, slug)
     return {"in_my_list": True}
 
@@ -302,6 +463,248 @@ def put_progress(
     return {"ok": True}
 
 
+# --- reviews ---
+
+
+@router.get(
+    "/books/{slug}/reviews",
+    response_model=s.BookReviews,
+    responses={404: {"model": s.ApiError}},
+)
+def book_reviews(
+    slug: str,
+    request: Request,
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=20, ge=1, le=50),
+    p: Principal | None = Depends(maybe_member),
+):
+    """Rating summary, the signed-in reader's own review, then others' written reviews."""
+    open_book(slug, request, p)
+    return queries.book_reviews(slug, p.sub if p else None, offset, limit)
+
+
+@router.get("/me/reviews", response_model=s.MyReviews)
+def my_reviews(
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=20, ge=1, le=50),
+    p: Principal = Depends(member),
+):
+    return queries.my_reviews(p.sub, offset, limit)
+
+
+@router.put(
+    "/me/reviews/{slug}",
+    response_model=s.Review,
+    responses={400: {"model": s.ApiError}, 404: {"model": s.ApiError}},
+)
+def put_review(
+    slug: str,
+    body: s.ReviewIn,
+    request: Request,
+    p: Principal = Depends(member),
+    app: Bookd = Depends(_app),
+):
+    """Write or rewrite the member's review: a rating (0-100 %), text, or both; with tag
+    ratings, the overall rating is their average."""
+    rate_limit("review", f"sub:{p.sub}", 60, 3600)
+    b = open_book(slug, request, p)
+    try:
+        doc = app.save_review(
+            p.sub,
+            slug,
+            body.rating,
+            body.text,
+            body.spoiler,
+            _reviewer(p),
+            tags=[t.model_dump() for t in body.tags],
+            book_tags=tags_of(b),
+        )
+    except reviews.ReviewInvalid as exc:
+        raise BookdError(400, "invalid_review", str(exc))
+    return reviews.public(doc, p.sub)
+
+
+@router.delete("/me/reviews/{slug}", response_model=s.Ok)
+def delete_review(slug: str, p: Principal = Depends(member), app: Bookd = Depends(_app)):
+    # No catalog check: a review of a book since taken out can still be deleted.
+    rate_limit("review", f"sub:{p.sub}", 60, 3600)
+    app.delete_review(p.sub, slug)
+    return {"ok": True}
+
+
+@router.post(
+    "/me/import/goodreads",
+    response_model=s.GoodreadsReport,
+    responses={400: {"model": s.ApiError}},
+)
+def import_goodreads(
+    body: s.GoodreadsImportIn,
+    request: Request,
+    p: Principal = Depends(member),
+    app: Bookd = Depends(_app),
+):
+    """A Goodreads library export: ratings and reviews become bookd reviews, shelved books go to
+    the Library. With dryRun (the default) nothing changes: the reply says what would.
+    12 calls an hour (a preview and an import are two)."""
+    rate_limit("goodreads", f"sub:{p.sub}", 12, 3600)
+    try:
+        rows = goodreads.parse(body.csv)
+    except goodreads.NotGoodreads as exc:
+        raise BookdError(400, "not_goodreads", str(exc))
+    if not rows:
+        raise BookdError(400, "not_goodreads", "That Goodreads export has no books in it.")
+    country = request_country(request)
+    plan = goodreads.plan(rows, queries.catalog_index(), lambda b: available(b, country))
+    report = plan.report(queries.card)
+    if not body.dry_run:
+        app.ensure(p.sub)
+        every = {x for r in rows for x in r.shelves}
+        shelves = every if body.shelves is None else {x.lower() for x in body.shelves} & every
+        report["applied"] = app.import_goodreads(
+            p.sub, _reviewer(p), plan.matches, shelves, body.overwrite
+        )
+    return report
+
+
+# --- EPUB download ---
+
+
+@router.get(
+    "/books/{slug}/epub",
+    responses={
+        200: {"content": {"application/epub+zip": {}}},
+        403: {"model": s.ApiError},
+        404: {"model": s.ApiError},
+        429: {"model": s.ApiError},
+    },
+)
+def book_epub(
+    slug: str,
+    request: Request,
+    p: Principal | None = Depends(maybe_member),
+    app: Bookd = Depends(_app),
+):
+    """The book as an EPUB file, with the chapters the reader's plan opens. 20 an hour."""
+    rate_limit("epub", _who(request, p), 20, 3600)
+    b = open_book(slug, request, p)
+    reader = _reader(p, app)
+    access = queries.access_for(reader, slug)
+    open_idx = [c["idx"] for c in b.get("chapters", []) if chapter_lock(access, c["idx"]) is None]
+    if not open_idx:
+        raise BookdError(403, "locked", "Your plan doesn't open any of this book yet.", "upgrade")
+    if max(open_idx) >= (TIERS["peach"].chapters or 0):
+        count_against_cap(app, reader, slug)
+    store = get_catalog_store()
+    chapters = [c for c in (store.chapter(slug, i) for i in open_idx) if c]
+    total = len(b.get("chapters", []))
+    note = None
+    if len(chapters) < total:
+        note = (
+            f"This copy has {len(chapters)} of the book's {total} chapters: the ones your bookd plan "
+            "opens. A plan with every book opens the rest; sign in on bookd to read on."
+        )
+    data = epub_export.build(
+        {**b, "source_note": b.get("rights") or "Text in the public domain in the United States."},
+        [{"idx": c["idx"], "title": c["title"], "paragraphs": c["paragraphs"], "format": c.get("format")} for c in chapters],
+        locked_note=note,
+        image=studio.image_bytes,
+    )
+    name = epub_export.file_name(b["title"])
+    return Response(
+        data,
+        media_type="application/epub+zip",
+        headers={
+            "Content-Disposition": f'attachment; filename="{name}"',
+            "Cache-Control": "private, no-store",
+        },
+    )
+
+
+# --- usage events (only from readers who agreed, and never with DNT or GPC) ---
+
+
+@router.post("/events", status_code=status.HTTP_204_NO_CONTENT, responses={429: {"model": s.ApiError}})
+def events(
+    body: s.EventsIn,
+    request: Request,
+    p: Principal | None = Depends(maybe_member),
+):
+    """Usage for the admin dashboard: which books are opened, read, downloaded and shared, and
+    which genres and tags are browsed. Stored without IP or account; see bookd_ops."""
+    if request.headers.get("dnt") == "1" or request.headers.get("sec-gpc") == "1":
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+    rate_limit("events", f"ip:{client_ip(request)}", 120, 60)
+    known = queries._books_by_slug()
+    country = request_country(request)
+    uid = reader_uid(p.sub) if p else None
+    rows = []
+    for e in body.events:
+        if e.book and e.book not in known:
+            continue
+        rows.append({
+            "type": e.type,
+            "book": e.book,
+            "genre": e.genre,
+            "tag": e.tag,
+            "platform": body.platform,
+            "country": country,
+            "uid": uid,
+        })
+    get_event_store().add_many(rows)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+# --- DMCA notices, book requests, feedback ---
+
+_EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def _message_fields(body: s.MessageIn) -> dict:
+    """What each kind of message needs; raises 400 with what's missing."""
+    def need(*names: str) -> None:
+        missing = [n for n in names if not str(getattr(body, n)).strip()]
+        if missing:
+            raise BookdError(400, "invalid_body", f"Fill in: {', '.join(missing)}.")
+
+    if body.email and not _EMAIL.match(body.email.strip()):
+        raise BookdError(400, "invalid_body", "That email address doesn't look right.")
+    if body.kind == "dmca":
+        need("name", "email", "work", "urls", "signature")
+        if not (body.good_faith and body.accurate):
+            raise BookdError(400, "invalid_body", "A DMCA notice needs both statements.")
+        keys = ("name", "email", "work", "urls", "signature", "good_faith", "accurate")
+    elif body.kind == "request":
+        need("title")
+        keys = ("title", "author", "note", "name", "email")
+    else:
+        need("message")
+        keys = ("topic", "message", "name", "email")
+    return {k: (v.strip() if isinstance(v, str) else v) for k in keys if (v := getattr(body, k)) not in ("", None)}
+
+
+@router.post(
+    "/messages",
+    response_model=s.Ok,
+    responses={400: {"model": s.ApiError}, 429: {"model": s.ApiError}},
+)
+def send_message(
+    body: s.MessageIn,
+    request: Request,
+    p: Principal | None = Depends(maybe_member),
+):
+    """A DMCA notice, a request for a book, or feedback. Admins read them in the admin panel.
+    5 an hour from one address."""
+    fields = _message_fields(body)
+    rate_limit("messages", f"ip:{client_ip(request)}", 5, 3600)
+    get_message_store().add({
+        "kind": body.kind,
+        "fields": fields,
+        "account": (p.email or p.username or None) if p else None,
+        "country": request_country(request),
+    })
+    return {"ok": True}
+
+
 def _payments_down() -> BookdError:
     return BookdError(
         500, "payments_unavailable", "Payments aren't working right now. Try again soon."
@@ -311,18 +714,23 @@ def _payments_down() -> BookdError:
 @router.post(
     "/me/subscription",
     response_model=s.MeAfterPlanChange,
-    responses={500: {"model": s.ApiError}},
+    responses={400: {"model": s.ApiError}, 409: {"model": s.ApiError}, 500: {"model": s.ApiError}},
 )
 def change_plan(
     body: s.SubscriptionIn, p: Principal = Depends(member), app: Bookd = Depends(_app)
 ):
-    """Change plan. A free plan applies at once (checkout null). A paid one answers with a
-    Razorpay order for the app's checkout modal; the plan starts at /me/subscription/verify."""
+    """Change plan. A free plan applies at once (checkout null). A paid one, for a term (monthly,
+    annual, or lifetime with Gold), answers with a Razorpay order for the app's checkout modal; the
+    plan starts at /me/subscription/verify. Buying the plan you're on adds to what's left of it."""
     app.ensure(p.sub)
     try:
-        reader, checkout = billing.change_tier(app, p.sub, body.tier)
+        reader, checkout = billing.change_tier(app, p.sub, body.tier, body.term)
     except PaymentUnavailable:
         raise _payments_down()
+    except PlanRefused as exc:
+        raise BookdError(409, "plan_refused", str(exc))
+    except ValueError as exc:
+        raise BookdError(400, "invalid_body", str(exc))
     return {**_me(p, reader), "checkout": checkout}
 
 
