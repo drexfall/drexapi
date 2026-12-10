@@ -6,7 +6,8 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from functools import lru_cache
 
-from domain.bookd.readmodels.store import CatalogStore, ProgressStore, ReaderStore
+from domain.bookd.chapter_format import pack, unpack
+from domain.bookd.readmodels.store import CatalogStore, ProgressStore, ReaderStore, ReviewStore
 from infrastructure.bookd.chapter_text import ChapterNotFound, ChapterTextStore
 from infrastructure.bookd.media import r2_configured
 from infrastructure.config import Settings, get_settings
@@ -22,22 +23,43 @@ def _now() -> str:
 _HEAVY = ("chapters", "tracks", "description")
 
 
+# Set in the admin panel; an importer re-running must not undo them. Tags count only once an
+# admin has edited them (tags_edited); until then tags_build may replace them.
+_ADMIN_FIELDS = ("disabled", "geo")
+
+
+def _keep_admin_fields(new: dict, old: dict | None) -> dict:
+	if not old:
+		return new
+	kept = {k: old[k] for k in _ADMIN_FIELDS if k in old and k not in new}
+	if old.get("tags_edited"):
+		kept |= {"tags": old.get("tags", []), "tags_edited": True}
+	return {**new, **kept}
+
+
 def _card_fields(doc: dict) -> dict:
 	# book docs without the per-chapter list, for rows and search
 	return {k: v for k, v in doc.items() if k not in _HEAVY}
 
 
-def _pack(paragraphs: list[str]) -> bytes:
-	"""Chapter text is stored zlib-compressed: a few thousand books then fit a small cluster."""
-	return zlib.compress(json.dumps(paragraphs, ensure_ascii=False, separators=(",", ":")).encode(), 9)
+def _pack(text: list | dict) -> bytes:
+	"""Chapter text (chapter_format.pack's shape) is stored zlib-compressed: a few thousand books then
+	fit a small cluster."""
+	return zlib.compress(json.dumps(text, ensure_ascii=False, separators=(",", ":")).encode(), 9)
+
+
+def _text_of(chapter: dict) -> list | dict:
+	"""A chapter's text and formatting in their stored shape."""
+	return pack(chapter["paragraphs"], chapter.get("format"))
 
 
 def _unpack(doc: dict) -> dict:
-	"""A stored chapter with its paragraphs as a list, whether stored packed or (older docs) plain."""
+	"""A stored chapter with its paragraphs as a list and its format, whether stored packed or (older
+	docs) plain."""
 	if "z" not in doc:
-		return doc
+		return {"format": None, **doc}
 	out = {k: v for k, v in doc.items() if k != "z"}
-	out["paragraphs"] = json.loads(zlib.decompress(doc["z"]))
+	out.update(unpack(json.loads(zlib.decompress(doc["z"]))))
 	return out
 
 
@@ -58,6 +80,36 @@ class InMemoryReaderStore:
 	def get_by_sub(self, sub: str) -> dict | None:
 		return next((dict(d) for d in self._docs.values() if d["sub"] == sub), None)
 
+	# --- admin ---
+
+	def count(self) -> int:
+		return len(self._docs)
+
+	def tiers(self) -> dict[str, int]:
+		out: dict[str, int] = {}
+		for d in self._docs.values():
+			out[d["tier"]] = out.get(d["tier"], 0) + 1
+		return out
+
+	def signups(self, since: str) -> list[dict]:
+		"""[{day, n}]: members who joined on each day since `since` (ISO)."""
+		out: dict[str, int] = {}
+		for d in self._docs.values():
+			if d["created_at"] >= since:
+				out[d["created_at"][:10]] = out.get(d["created_at"][:10], 0) + 1
+		return [{"day": k, "n": v} for k, v in sorted(out.items())]
+
+	def page(self, offset: int, limit: int) -> list[dict]:
+		rows = sorted(self._docs.values(), key=lambda d: d["created_at"], reverse=True)
+		return [dict(d) for d in rows[offset : offset + limit]]
+
+	def count_term(self, term: str) -> int:
+		return sum(1 for d in self._docs.values() if d.get("term") == term)
+
+	def get_many_by_sub(self, subs: list[str]) -> dict[str, dict]:
+		want = set(subs)
+		return {d["sub"]: dict(d) for d in self._docs.values() if d["sub"] in want}
+
 
 class InMemoryCatalogStore:
 	def __init__(self) -> None:
@@ -65,7 +117,7 @@ class InMemoryCatalogStore:
 		self._chapters: dict[tuple[str, int], dict] = {}
 
 	def upsert_book(self, doc: dict) -> None:
-		self._books[doc["slug"]] = dict(doc)
+		self._books[doc["slug"]] = _keep_admin_fields(dict(doc), self._books.get(doc["slug"]))
 
 	def replace_chapters(self, slug: str, chapters: list[dict]) -> None:
 		for key in [k for k in self._chapters if k[0] == slug]:
@@ -101,6 +153,7 @@ class InMemoryCatalogStore:
 			if needle in b["title"].lower()
 			or needle in b["author"].lower()
 			or any(needle in g.lower() for g in b["genres"])
+			or any(needle in t.lower() for t in b.get("tags") or [])
 			or b.get("language", "en") in (languages or [])
 		]
 		return hits[:limit]
@@ -175,6 +228,34 @@ class MongoReaderStore:
 	def get_by_sub(self, sub: str) -> dict | None:
 		return self._coll.find_one({"sub": sub}, _NO_ID)
 
+	# --- admin ---
+
+	def count(self) -> int:
+		return self._coll.count_documents({})
+
+	def tiers(self) -> dict[str, int]:
+		return {r["_id"]: r["n"] for r in self._coll.aggregate([{"$group": {"_id": "$tier", "n": {"$sum": 1}}}])}
+
+	def signups(self, since: str) -> list[dict]:
+		rows = self._coll.aggregate([
+			{"$match": {"created_at": {"$gte": since}}},
+			{"$group": {"_id": {"$substrCP": ["$created_at", 0, 10]}, "n": {"$sum": 1}}},
+			{"$sort": {"_id": 1}},
+		])
+		return [{"day": r["_id"], "n": r["n"]} for r in rows]
+
+	def page(self, offset: int, limit: int) -> list[dict]:
+		return list(self._coll.find({}, _NO_ID).sort("created_at", -1).skip(offset).limit(limit))
+
+	def count_term(self, term: str) -> int:
+		"""Members whose current plan was bought for `term` (e.g. lifetime, for founder pricing)."""
+		return self._coll.count_documents({"term": term})
+
+	def get_many_by_sub(self, subs: list[str]) -> dict[str, dict]:
+		if not subs:
+			return {}
+		return {d["sub"]: d for d in self._coll.find({"sub": {"$in": list(set(subs))}}, _NO_ID)}
+
 
 def _r2_text_store(settings: Settings) -> ChapterTextStore | None:
 	return ChapterTextStore() if r2_configured(settings) else None
@@ -201,6 +282,8 @@ class MongoCatalogStore:
 			self._chapters.create_index([("book", ASCENDING), ("idx", ASCENDING)], unique=True)
 
 	def upsert_book(self, doc: dict) -> None:
+		old = self._books.find_one({"_id": doc["slug"]}, {k: 1 for k in (*_ADMIN_FIELDS, "tags", "tags_edited")})
+		doc = _keep_admin_fields(doc, old)
 		self._books.replace_one({"_id": doc["slug"]}, {"_id": doc["slug"], **doc}, upsert=True)
 
 	def _listed_idxs(self, slug: str) -> set[int]:
@@ -213,13 +296,13 @@ class MongoCatalogStore:
 			self._chapters.delete_many({"book": slug})
 			if chapters:
 				self._chapters.insert_many([
-					{"book": slug, **{k: v for k, v in c.items() if k != "paragraphs"}, "z": _pack(c["paragraphs"])}
+					{"book": slug, **{k: v for k, v in c.items() if k not in ("paragraphs", "format")}, "z": _pack(_text_of(c))}
 					for c in chapters
 				])
 			return
 		# Runs before upsert_book, so the stored doc still lists the previous import's chapters.
 		old = self._listed_idxs(slug)
-		self._text.put_many(slug, [(c["idx"], c["paragraphs"]) for c in chapters])
+		self._text.put_many(slug, [(c["idx"], _text_of(c)) for c in chapters])
 		self._chapters.delete_many({"book": slug})  # text this book may still have in Mongo
 		# A shorter re-import leaves R2 objects past the new last chapter.
 		self._delete_text(slug, old - {c["idx"] for c in chapters})
@@ -248,7 +331,7 @@ class MongoCatalogStore:
 			return None
 		if self._text is not None:
 			try:
-				return {"book": slug, **listed[0], "paragraphs": self._text.get(slug, idx)}
+				return {"book": slug, **listed[0], **unpack(self._text.get(slug, idx))}
 			except ChapterNotFound:
 				pass  # not moved to R2 yet: read it from Mongo below
 		doc = self._chapters.find_one({"book": slug, "idx": idx}, _NO_ID)
@@ -260,7 +343,7 @@ class MongoCatalogStore:
 	def search(self, q: str, limit: int, languages: list[str] | None = None) -> list[dict]:
 		# A few thousand small docs: a case-insensitive scan is fine and needs no text index.
 		rx = {"$regex": re.escape(q), "$options": "i"}
-		match: list[dict] = [{"title": rx}, {"author": rx}, {"genres": rx}]
+		match: list[dict] = [{"title": rx}, {"author": rx}, {"genres": rx}, {"tags": rx}]
 		if languages:
 			match.append({"language": {"$in": languages}})
 		cur = self._books.find({"$or": match}, {"_id": 0, **{k: 0 for k in _HEAVY}})
@@ -315,8 +398,8 @@ class MongoCatalogStore:
 			self._chapters.delete_many({"_id": {"$in": done}})
 
 		def one(d: dict) -> None:
-			paragraphs = _unpack({k: v for k, v in d.items() if k != "_id"}).get("paragraphs") or []
-			self._text.put(slug, d["idx"], paragraphs)
+			c = _unpack({k: v for k, v in d.items() if k != "_id"})
+			self._text.put(slug, d["idx"], pack(c.get("paragraphs") or [], c.get("format")))
 			self._chapters.delete_one({"_id": d["_id"]})
 
 		with ThreadPoolExecutor(max_workers=8) as pool:
@@ -344,6 +427,141 @@ class MongoProgressStore:
 
 	def recent(self, sub: str, limit: int) -> list[dict]:
 		return list(self._coll.find({"sub": sub}, _NO_ID).sort("updated_at", -1).limit(limit))
+
+	def delete_all(self, sub: str) -> None:
+		self._coll.delete_many({"sub": sub})
+
+
+# --- reviews ---
+
+
+def _summary(ratings: list[int], with_text: int, tags: dict[str, list[int]] | None = None) -> dict:
+	"""Ratings (0-100) in ten bands (0-9, 10-19 ... 90-100), their count and mean, how many
+	reviews have text, and each tag's mean from those who rated the tags."""
+	histogram = [0] * 10
+	for r in ratings:
+		histogram[min(9, r // 10)] += 1
+	count = len(ratings)
+	return {
+		"count": count,
+		"average": round(sum(ratings) / count, 1) if count else None,
+		"histogram": histogram,
+		"reviews": with_text,
+		"tags": sorted(
+			({"tag": t, "average": round(sum(v) / len(v), 1), "count": len(v)} for t, v in (tags or {}).items() if v),
+			key=lambda x: (-x["count"], x["tag"]),
+		),
+	}
+
+
+class InMemoryReviewStore:
+	def __init__(self) -> None:
+		self._docs: dict[tuple[str, str], dict] = {}
+
+	def put(self, doc: dict) -> None:
+		self._docs[(doc["sub"], doc["book"])] = dict(doc)
+
+	def get(self, sub: str, book: str) -> dict | None:
+		d = self._docs.get((sub, book))
+		return dict(d) if d else None
+
+	def delete(self, sub: str, book: str) -> bool:
+		return self._docs.pop((sub, book), None) is not None
+
+	def _newest(self, docs) -> list[dict]:
+		return sorted((dict(d) for d in docs), key=lambda d: d["updated_at"], reverse=True)
+
+	def for_book(self, book: str, offset: int, limit: int, exclude_sub: str | None = None) -> list[dict]:
+		docs = [d for (s, b), d in self._docs.items() if b == book and s != exclude_sub and d.get("text")]
+		return self._newest(docs)[offset : offset + limit]
+
+	def summary(self, book: str) -> dict:
+		docs = [d for (_, b), d in self._docs.items() if b == book]
+		tags: dict[str, list[int]] = {}
+		for d in docs:
+			for t in d.get("tags") or []:
+				tags.setdefault(t["tag"], []).append(t["rating"])
+		return _summary(
+			[d["rating"] for d in docs if d.get("rating") is not None],
+			sum(1 for d in docs if d.get("text")),
+			tags,
+		)
+
+	def by_sub(self, sub: str, offset: int, limit: int) -> list[dict]:
+		return self._newest(d for (s, _), d in self._docs.items() if s == sub)[offset : offset + limit]
+
+	def count_by_sub(self, sub: str) -> int:
+		return sum(1 for (s, _) in self._docs if s == sub)
+
+	def total(self) -> int:
+		return len(self._docs)
+
+	def set_reviewer(self, sub: str, reviewer: dict) -> None:
+		for (s, _), d in self._docs.items():
+			if s == sub:
+				d["reviewer"] = dict(reviewer)
+
+	def delete_all(self, sub: str) -> None:
+		for key in [k for k in self._docs if k[0] == sub]:
+			del self._docs[key]
+
+
+class MongoReviewStore:
+	"""`bookd_reviews`, one doc per (sub, book). Ratings are summed per book on read: a book has
+	a few hundred reviews at most, and the (book, rating) index covers the count."""
+
+	def __init__(self, settings: Settings) -> None:
+		from pymongo import ASCENDING, DESCENDING
+
+		self._coll = _mongo_db(settings.mongo_uri, settings.mongo_db)["bookd_reviews"]
+		self._coll.create_index([("sub", ASCENDING), ("book", ASCENDING)], unique=True)
+		self._coll.create_index([("sub", ASCENDING), ("updated_at", DESCENDING)])
+		self._coll.create_index([("book", ASCENDING), ("updated_at", DESCENDING)])
+		self._coll.create_index([("book", ASCENDING), ("rating", ASCENDING)])
+
+	def put(self, doc: dict) -> None:
+		self._coll.replace_one({"sub": doc["sub"], "book": doc["book"]}, dict(doc), upsert=True)
+
+	def get(self, sub: str, book: str) -> dict | None:
+		return self._coll.find_one({"sub": sub, "book": book}, _NO_ID)
+
+	def delete(self, sub: str, book: str) -> bool:
+		return self._coll.delete_one({"sub": sub, "book": book}).deleted_count > 0
+
+	def for_book(self, book: str, offset: int, limit: int, exclude_sub: str | None = None) -> list[dict]:
+		q: dict = {"book": book, "text": {"$gt": ""}}
+		if exclude_sub:
+			q["sub"] = {"$ne": exclude_sub}
+		return list(self._coll.find(q, _NO_ID).sort("updated_at", -1).skip(offset).limit(limit))
+
+	def summary(self, book: str) -> dict:
+		ratings: list[int] = []
+		for row in self._coll.aggregate([
+			{"$match": {"book": book, "rating": {"$gte": 0}}},
+			{"$group": {"_id": "$rating", "n": {"$sum": 1}}},
+		]):
+			ratings += [int(row["_id"])] * int(row["n"])
+		tags: dict[str, list[int]] = {}
+		for row in self._coll.aggregate([
+			{"$match": {"book": book, "tags.0": {"$exists": True}}},
+			{"$unwind": "$tags"},
+			{"$group": {"_id": {"tag": "$tags.tag", "r": "$tags.rating"}, "n": {"$sum": 1}}},
+		]):
+			tags.setdefault(row["_id"]["tag"], []).extend([int(row["_id"]["r"])] * int(row["n"]))
+		with_text = self._coll.count_documents({"book": book, "text": {"$gt": ""}})
+		return _summary(ratings, with_text, tags)
+
+	def by_sub(self, sub: str, offset: int, limit: int) -> list[dict]:
+		return list(self._coll.find({"sub": sub}, _NO_ID).sort("updated_at", -1).skip(offset).limit(limit))
+
+	def count_by_sub(self, sub: str) -> int:
+		return self._coll.count_documents({"sub": sub})
+
+	def total(self) -> int:
+		return self._coll.estimated_document_count()
+
+	def set_reviewer(self, sub: str, reviewer: dict) -> None:
+		self._coll.update_many({"sub": sub, "reviewer": {"$ne": reviewer}}, {"$set": {"reviewer": reviewer}})
 
 	def delete_all(self, sub: str) -> None:
 		self._coll.delete_many({"sub": sub})
@@ -385,13 +603,16 @@ def get_newsletter_store() -> InMemoryNewsletterStore | MongoNewsletterStore:
 _override: dict | None = None
 
 
-def set_stores(*, readers=None, catalog=None, progress=None) -> None:
+def set_stores(*, readers=None, catalog=None, progress=None, reviews=None) -> None:
 	"""Force stores (tests). Call with no arguments to go back to settings."""
 	global _override
-	if readers is None and catalog is None and progress is None:
+	if readers is None and catalog is None and progress is None and reviews is None:
 		_override = None
 	else:
-		_override = {"readers": readers, "catalog": catalog, "progress": progress}
+		_override = {
+			"readers": readers, "catalog": catalog, "progress": progress,
+			"reviews": reviews if reviews is not None else InMemoryReviewStore(),
+		}
 
 
 def mongo_configured() -> bool:
@@ -416,6 +637,12 @@ def _progress() -> ProgressStore:
 	return MongoProgressStore(s) if s.mongo_uri else InMemoryProgressStore()
 
 
+@lru_cache
+def _reviews() -> ReviewStore:
+	s = get_settings()
+	return MongoReviewStore(s) if s.mongo_uri else InMemoryReviewStore()
+
+
 def get_reader_store() -> ReaderStore:
 	return _override["readers"] if _override else _readers()
 
@@ -426,3 +653,7 @@ def get_catalog_store() -> CatalogStore:
 
 def get_progress_store() -> ProgressStore:
 	return _override["progress"] if _override else _progress()
+
+
+def get_review_store() -> ReviewStore:
+	return _override["reviews"] if _override else _reviews()

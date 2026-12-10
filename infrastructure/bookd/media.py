@@ -82,6 +82,12 @@ def r2_put(key: str, body: bytes, content_type: str) -> None:
 		raise RuntimeError(f"R2 PUT {key} failed: {res.status_code} {res.text[:300]}")
 
 
+def r2_delete(key: str) -> None:
+	res = requests.delete(r2_url("DELETE", key, 300), timeout=30)
+	if not res.ok and res.status_code != 404:
+		raise RuntimeError(f"R2 DELETE {key} failed: {res.status_code} {res.text[:300]}")
+
+
 def imagekit_configured(s: Settings | None = None) -> bool:
 	"""Uploading needs only the private key; ImageKit answers with the file's URL."""
 	s = s or get_settings()

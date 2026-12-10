@@ -1,4 +1,5 @@
-"""Chapter text in Cloudflare R2: one gzip-compressed JSON array of paragraphs per chapter.
+"""Chapter text in Cloudflare R2: one gzip-compressed JSON document per chapter, its paragraphs (a
+plain array) or its paragraphs with their formatting (domain.bookd.chapter_format.pack's shape).
 
 Key: books/<slug>/<idx>.json.gz in the private narration bucket. Every request is presigned
 server-side for a few minutes and never handed to a client: the chapter route checks the reader's
@@ -28,11 +29,15 @@ def chapter_key(slug: str, idx: int) -> str:
 	return f"books/{slug}/{idx}.json.gz"
 
 
-def encode(paragraphs: list[str]) -> bytes:
-	return gzip.compress(json.dumps(paragraphs, ensure_ascii=False, separators=(",", ":")).encode(), 9)
+# A chapter's text as stored: a list of paragraphs, or {"p": paragraphs, "f": format}.
+Text = list | dict
 
 
-def decode(body: bytes) -> list[str]:
+def encode(text: Text) -> bytes:
+	return gzip.compress(json.dumps(text, ensure_ascii=False, separators=(",", ":")).encode(), 9)
+
+
+def decode(body: bytes) -> Text:
 	# requests un-gzips bodies served with Content-Encoding: gzip; anything else is still compressed.
 	if body[:2] == b"\x1f\x8b":
 		body = gzip.decompress(body)
@@ -48,10 +53,10 @@ class _LRU:
 
 	def __init__(self, size: int, ttl: float) -> None:
 		self._size, self._ttl = size, ttl
-		self._items: OrderedDict[tuple[str, int], tuple[float, list[str]]] = OrderedDict()
+		self._items: OrderedDict[tuple[str, int], tuple[float, Text]] = OrderedDict()
 		self._lock = threading.Lock()
 
-	def get(self, key: tuple[str, int]) -> list[str] | None:
+	def get(self, key: tuple[str, int]) -> Text | None:
 		with self._lock:
 			hit = self._items.get(key)
 			if hit is None:
@@ -63,7 +68,7 @@ class _LRU:
 			self._items.move_to_end(key)
 			return value
 
-	def put(self, key: tuple[str, int], value: list[str]) -> None:
+	def put(self, key: tuple[str, int], value: Text) -> None:
 		with self._lock:
 			self._items[key] = (time.monotonic(), value)
 			self._items.move_to_end(key)
@@ -76,7 +81,7 @@ class _LRU:
 
 
 class ChapterTextStore:
-	"""put/get/delete chapter paragraphs in R2, with an in-process cache in front of get.
+	"""put/get/delete chapter text in R2, with an in-process cache in front of get.
 
 	`url_for(method, key)` makes the presigned URL; tests pass one that points at a fake server.
 	"""
@@ -123,27 +128,27 @@ class ChapterTextStore:
 
 	# --- the store ---
 
-	def put(self, slug: str, idx: int, paragraphs: list[str]) -> None:
-		self._request("PUT", chapter_key(slug, idx), body=encode(paragraphs),
+	def put(self, slug: str, idx: int, text: Text) -> None:
+		self._request("PUT", chapter_key(slug, idx), body=encode(text),
 					  headers={"Content-Type": "application/json", "Content-Encoding": "gzip"})
-		self._cache.put((slug, idx), list(paragraphs))
+		self._cache.put((slug, idx), text)
 
-	def put_many(self, slug: str, chapters: Iterable[tuple[int, list[str]]]) -> None:
+	def put_many(self, slug: str, chapters: Iterable[tuple[int, Text]]) -> None:
 		"""Upload several chapters at once; raises if any upload fails."""
 		items = list(chapters)
 		with ThreadPoolExecutor(max_workers=UPLOAD_WORKERS) as pool:
 			list(pool.map(lambda c: self.put(slug, c[0], c[1]), items))
 
-	def get(self, slug: str, idx: int) -> list[str]:
+	def get(self, slug: str, idx: int) -> Text:
 		hit = self._cache.get((slug, idx))
 		if hit is not None:
 			return hit
 		res = self._request("GET", chapter_key(slug, idx), ok_missing=True)
 		if res is None:
 			raise ChapterNotFound(f"{chapter_key(slug, idx)} is not in R2")
-		paragraphs = decode(res.content)
-		self._cache.put((slug, idx), paragraphs)
-		return paragraphs
+		text = decode(res.content)
+		self._cache.put((slug, idx), text)
+		return text
 
 	def delete(self, slug: str, idx: int) -> None:
 		self._cache.drop((slug, idx))

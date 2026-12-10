@@ -10,6 +10,7 @@ def _fresh(rid: str, sub: str, ts: str) -> dict:
 	return {
 		"id": rid, "sub": sub, "tier": FREE_TIER, "renews_at": None,
 		"unlocks": {}, "my_list": [], "created_at": ts, "updated_at": ts,
+		"term": None, "adult_confirmed_at": None, "profile_public": False, "author": None,
 	}
 
 
@@ -36,8 +37,45 @@ class BookdReadModel(ProcessApplication):
 		def fn(doc):
 			doc["tier"] = tier_id(e.tier)
 			doc["renews_at"] = e.renews_at
+			doc["term"] = None
 
 		self._patch(e, fn)
+
+	@policy.register
+	def _bought(self, e: Reader.PlanBought, processing_event):
+		def fn(doc):
+			doc["tier"] = tier_id(e.tier)
+			doc["term"] = e.term
+			doc["renews_at"] = e.renews_at
+
+		self._patch(e, fn)
+
+	@policy.register
+	def _adult(self, e: Reader.AdultConfirmed, processing_event):
+		self._patch(e, lambda doc: doc.update(adult_confirmed_at=e.at))
+
+	@policy.register
+	def _visibility(self, e: Reader.ProfileVisibilityChanged, processing_event):
+		self._patch(e, lambda doc: doc.update(profile_public=e.public))
+
+	@policy.register
+	def _author_on(self, e: Reader.AuthorModeEnabled, processing_event):
+		def fn(doc):
+			since = (doc.get("author") or {}).get("since") or e.at
+			doc["author"] = {"enabled": True, "pen_name": e.pen_name, "bio": e.bio, "links": list(e.links), "since": since}
+
+		self._patch(e, fn)
+
+	@policy.register
+	def _author_edit(self, e: Reader.AuthorProfileUpdated, processing_event):
+		def fn(doc):
+			doc["author"] = {**(doc.get("author") or {}), "pen_name": e.pen_name, "bio": e.bio, "links": list(e.links)}
+
+		self._patch(e, fn)
+
+	@policy.register
+	def _author_off(self, e: Reader.AuthorModeDisabled, processing_event):
+		self._patch(e, lambda doc: doc.update(author={**(doc.get("author") or {}), "enabled": False}))
 
 	@policy.register
 	def _unlocked(self, e: Reader.BookUnlocked, processing_event):
