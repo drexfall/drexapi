@@ -8,7 +8,10 @@ from scalar_fastapi import AgentScalarConfig, Theme, add_scalar_reference
 
 from api.accounts import router as accounts
 from api.admin import router as admin
+from api.bookd import admin as bookd_admin
 from api.bookd import router as bookd
+from api.bookd import social as bookd_social
+from api.bookd import studio as bookd_studio
 from api.carousels import router as carousels
 from api.trackistor.routers import trackistor
 from api.trackistor.routers import ingest as trackistor_ingest
@@ -89,6 +92,8 @@ app.add_middleware(
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
+    # bookd's EPUB download names its file; a 429 says when to retry
+    expose_headers=["Content-Disposition", "Retry-After"],
 )
 add_scalar_reference(
     app,
@@ -138,6 +143,12 @@ app.include_router(accounts.profiles_router)
 app.include_router(admin.router)
 # bookd (book subscriptions)
 app.include_router(bookd.router)
+app.include_router(bookd_social.router)
+app.include_router(bookd_admin.router)
+app.include_router(bookd_studio.router)
+app.include_router(bookd_studio.admin_router)
+# After CORS, so it runs first: other websites get a 403 before anything else.
+app.middleware("http")(bookd.bookd_origin_guard)
 app.add_exception_handler(bookd.BookdError, bookd.bookd_error_handler)
 app.add_exception_handler(
     RequestValidationError,
