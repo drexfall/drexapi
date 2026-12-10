@@ -1,0 +1,60 @@
+from pydantic import Field
+
+from api.bookd.schemas.base import CamelModel
+from api.bookd.schemas.book_card import BookCard
+
+
+class GoodreadsImportIn(CamelModel):
+	"""POST /me/import/goodreads. `csv` is the file Goodreads' Export Library makes."""
+	csv: str = Field(min_length=1, max_length=20_000_000)
+	# true: only report what would happen
+	dry_run: bool = True
+	# shelves whose books are saved to the Library; null for every shelf
+	shelves: list[str] | None = None
+	# replace reviews the member already wrote here with the Goodreads ones
+	overwrite: bool = False
+
+
+class GoodreadsShelf(CamelModel):
+	name: str
+	rows: int
+	# of those, books found in the catalog
+	matched: int
+
+
+class GoodreadsMatch(CamelModel):
+	book: BookCard
+	goodreads_title: str
+	# their Goodreads stars as bookd's percent (1 star = 20%)
+	rating: int | None
+	has_review: bool
+	shelves: list[str]
+
+
+class GoodreadsUnmatched(CamelModel):
+	title: str
+	author: str
+	shelf: str
+
+
+class GoodreadsApplied(CamelModel):
+	reviews_added: int
+	# already reviewed here, so left alone (overwrite was off)
+	reviews_kept: int
+	library_added: int
+	reading_added: int
+
+
+class GoodreadsReport(CamelModel):
+	rows: int
+	matched_count: int
+	unmatched_count: int
+	# matched books with a rating, and with review text
+	ratings: int
+	reviews: int
+	shelves: list[GoodreadsShelf]
+	# the first 1,000 matched and 300 unmatched rows; the counts cover them all
+	matched: list[GoodreadsMatch]
+	unmatched: list[GoodreadsUnmatched]
+	# what the import did; null for a dry run
+	applied: GoodreadsApplied | None
