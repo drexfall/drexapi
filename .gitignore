@@ -5,3 +5,5 @@
 .vscode
 .venv
 .claude/settings.local.json
+data/
+audits/
