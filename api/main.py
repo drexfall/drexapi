@@ -2,7 +2,6 @@ from fastapi import FastAPI
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.openapi.utils import get_openapi
 from fastapi.responses import FileResponse
 from scalar_fastapi import AgentScalarConfig, Theme, add_scalar_reference
 
@@ -19,6 +18,7 @@ from api.trackistor.routers import projects as trackistor_projects
 from api.forms import router as forms
 from api.mcp import lifespan as mcp_lifespan
 from api.mcp import mcp_app
+from api import openapi
 from api.parser import router as parser
 from api.projects import router as projects
 from api.scan import router as scan
@@ -33,51 +33,7 @@ app = FastAPI(
 )
 
 
-def custom_openapi():
-    if app.openapi_schema:
-        return app.openapi_schema
-    openapi_schema = get_openapi(
-        title="drexapi",
-        version="1.0.0",
-        description="Umm...you're not supposed to be here",
-        routes=app.routes,
-    )
-    openapi_schema["info"]["x-logo"] = {"url": "https://drexfall.com/favicon.ico"}
-    openapi_schema.setdefault("components", {})["securitySchemes"] = {
-        "oauth2": {
-            "type": "oauth2",
-            "flows": {
-                "implicit": {
-                    "authorizationUrl": "https://auth.drexfall.com/oauth/authorize",
-                    "scopes": {
-                        "openid": "OpenID Connect",
-                        "profile": "Profile",
-                        "email": "Email",
-                        "read:project": "Read projects",
-                    },
-                    # Auth0 binds the token to this API only when asked for its audience
-                    "x-scalar-security-query": {
-                        "audience": get_settings().auth0_audience
-                    },
-                }
-            },
-        }
-    }
-    for path_item in openapi_schema.get("paths", {}).values():
-        for operation in path_item.values():
-            params = (
-                operation.get("parameters", []) if isinstance(operation, dict) else []
-            )
-            if any(
-                p.get("in") == "header" and p.get("name") == "authorization"
-                for p in params
-            ):
-                operation["security"] = [{"oauth2": []}]
-    app.openapi_schema = openapi_schema
-    return app.openapi_schema
-
-
-app.openapi = custom_openapi
+openapi.install(app)
 
 
 @app.get("/favicon.ico", include_in_schema=False)
@@ -97,7 +53,7 @@ app.add_middleware(
 )
 add_scalar_reference(
     app,
-    route="/",
+    route=openapi.DOCS_ROUTE,
     theme=Theme.BLUE_PLANET,
     telemetry=False,
     agent=AgentScalarConfig(disabled=True),
@@ -108,7 +64,7 @@ add_scalar_reference(
                 "flows": {
                     "implicit": {
                         "x-scalar-client-id": "BkLJOciFVjsBjS5O84twVIwELywpPazu",
-                        "x-scalar-redirect-uri": "http://localhost:8000",
+                        "x-scalar-redirect-uri": get_settings().docs_redirect_uri,
                         "authorizationUrl": "https://auth.drexfall.com/oauth/authorize",
                         "x-scalar-credentials-location": "header",
                         "selectedScopes": [
@@ -122,6 +78,8 @@ add_scalar_reference(
             }
         },
     },
+    sources=openapi.scalar_sources(),
+    servers=openapi.scalar_servers(),
     overrides={"documentDownloadType": "json"},
     integration=None,
 )

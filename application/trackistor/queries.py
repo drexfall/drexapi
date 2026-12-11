@@ -71,7 +71,13 @@ def history(p: dict, days: int) -> dict:
 	return {"days": days, "series": series}
 
 
-def sites() -> list[dict]:
+def _public_result(r: dict | None, with_errors: bool) -> dict | None:
+	if r is None or with_errors:
+		return r
+	return {**r, "errors": []}
+
+
+def sites(*, with_errors: bool = False) -> list[dict]:
 	store = get_trackistor_store()
 	meta = store.meta()
 	# a run can cover only some stores (`sync quartz`), so take each store's own latest result
@@ -84,7 +90,7 @@ def sites() -> list[dict]:
 		{
 			**{k: s.get(k) for k in ("key", "name", "baseUrl", "band", "enabled", "platform")},
 			"listingCount": counts.get(s["key"], 0),
-			"lastResult": last.get(s["key"]),
+			"lastResult": _public_result(last.get(s["key"]), with_errors),
 		}
 		for s in meta["sites"]
 	]

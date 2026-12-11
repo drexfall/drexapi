@@ -9,7 +9,7 @@ from eventsourcing.system import ProcessApplication, SingleThreadedRunner, Syste
 from infrastructure.config import get_settings
 
 from infrastructure.persistence import accounts as readmodel
-from domain.accounts.aggregate import UserProfile, slug_from_email
+from domain.accounts.aggregate import UserProfile, clean_username, random_username
 
 
 class ProvisioningError(Exception):
@@ -31,7 +31,12 @@ class Accounts(Application):
 			candidate = f"{base[:64 - len(suffix)]}{suffix}"
 		return candidate
 
-	def provision(self, *, sub: str, email: str, email_verified: bool) -> dict:
+	def provision(
+		self, *, sub: str, email: str, email_verified: bool, requested_username: str = ""
+	) -> dict:
+		"""The member's profile, created on their first request. Its username is the one they
+		chose at sign-up (`requested_username`, with a -2, -3 ... suffix if taken), or a random
+		one when there is none, e.g. after a social login."""
 		if not email:
 			raise ProvisioningError("Token has no email claim")
 		if not email_verified:
@@ -49,7 +54,7 @@ class Accounts(Application):
 		profile = UserProfile(
 			sub=sub,
 			email=email,
-			username=self._unique_username(slug_from_email(email)),
+			username=self._unique_username(clean_username(requested_username) or random_username()),
 			email_verified=email_verified,
 		)
 		self.save(profile)

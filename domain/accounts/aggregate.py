@@ -1,13 +1,25 @@
 import re
+import secrets
 
 from eventsourcing.domain import Aggregate, event
 
-_SLUG = re.compile(r"[^a-z0-9]+")
+
+_NOT_SLUG = re.compile(r"[^a-z0-9_]+")
 
 
-def slug_from_email(email: str) -> str:
-	base = _SLUG.sub("-", email.split("@")[0].lower()).strip("-")
-	return (base or "user")[:64]
+def clean_username(raw: str) -> str | None:
+	"""A chosen username in URL-safe form (lowercase letters, digits, _ and -), or None when
+	nothing usable is left. An email address is refused: usernames are public."""
+	raw = (raw or "").strip().lower()
+	if "@" in raw:
+		return None
+	name = _NOT_SLUG.sub("-", raw).strip("-")[:64]
+	return name if len(name) >= 3 else None
+
+
+def random_username() -> str:
+	"""A new member's username. Usernames are public, so it says nothing about their email."""
+	return f"reader-{secrets.token_hex(4)}"
 
 
 class UserProfile(Aggregate):

@@ -7,7 +7,7 @@ from infrastructure.persistence.trackistor import (
 	get_notification_store,
 )
 from api.trackistor.dependencies import trackistor_ready
-from api.deps import Principal, require_permission, require_principal
+from api.deps import Principal, optional_principal, require_permission, require_principal
 from api.permissions import TRACKISTOR_ADMIN
 
 
@@ -18,8 +18,9 @@ require_admin = require_permission(TRACKISTOR_ADMIN)
 
 
 @router.get("/sites")
-def list_sites():
-	return queries.sites()
+def list_sites(principal: Principal | None = Depends(optional_principal)):
+	# raw scraper errors can carry hosts, paths or proxy details: admins only
+	return queries.sites(with_errors=bool(principal and principal.can(TRACKISTOR_ADMIN)))
 
 
 @router.get("/categories")

@@ -27,6 +27,9 @@ class Principal:
     # from the access token's `permissions` claim: Auth0 RBAC, see api/permissions.py
     permissions: frozenset[str] = frozenset()
     username: str = ""
+    # the username the member chose at Auth0 sign-up: the namespaced `username` claim a
+    # Login Action adds. Used once, when their account is first provisioned.
+    requested_username: str = ""
 
     def can(self, permission: str) -> bool:
         return permission in self.permissions
@@ -110,6 +113,7 @@ def _claims_from_userinfo(token: str, settings: Settings) -> Principal:
             info.get("email_verified") or info.get(f"{ns}email_verified")
         ),
         raw=info,
+        requested_username=str(info.get(f"{ns}username") or ""),
     )
 
 
@@ -202,4 +206,5 @@ def verify_token(token: str, settings: Settings) -> Principal:
         email_verified=email_verified,
         raw=payload,
         permissions=_permissions(payload),
+        requested_username=str(payload.get(f"{ns}username") or ""),
     )

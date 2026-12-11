@@ -28,6 +28,15 @@ class Settings(BaseSettings):
     # bound to this API, so any app on the tenant could call it with them.
     auth0_allow_userinfo_tokens: bool = False
 
+    # --- API docs (Scalar at /): where Auth0 sends the browser back after "Authorize".
+    # Set it to the docs page's URL in each deployment, and list it among the Auth0 app's
+    # Allowed Callback URLs.
+    docs_redirect_uri: str = "http://localhost:8000"
+    # Locally: a deployed drexapi's base URL (e.g. https://api.example.com). The docs page
+    # then lets "Try it" requests go to either this server or that one. Leave it empty in
+    # deployments.
+    docs_deployed_url: str = ""
+
     # --- CORS: comma-separated browser origins allowed to call the API, or * ---
     cors_origins: str = "*"
 

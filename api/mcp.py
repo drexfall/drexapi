@@ -52,7 +52,10 @@ class Auth0TokenVerifier(TokenVerifier):
 
         try:
             doc = get_accounts_app().provision(
-                sub=base.sub, email=base.email, email_verified=base.email_verified
+                sub=base.sub,
+                email=base.email,
+                email_verified=base.email_verified,
+                requested_username=base.requested_username,
             )
         except ProvisioningError:
             return None

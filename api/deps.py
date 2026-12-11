@@ -25,7 +25,10 @@ def require_principal(
 
     try:
         doc = get_accounts_app().provision(
-            sub=base.sub, email=base.email, email_verified=base.email_verified
+            sub=base.sub,
+            email=base.email,
+            email_verified=base.email_verified,
+            requested_username=base.requested_username,
         )
     except ProvisioningError as exc:
         raise HTTPException(status.HTTP_403_FORBIDDEN, str(exc))
@@ -59,7 +62,10 @@ def optional_principal(
 		from application.accounts import get_accounts_app
 
 		doc = get_accounts_app().provision(
-			sub=base.sub, email=base.email, email_verified=base.email_verified
+			sub=base.sub,
+			email=base.email,
+			email_verified=base.email_verified,
+			requested_username=base.requested_username,
 		)
 		return replace(base, username=doc.get("username", ""))
 	except Exception:

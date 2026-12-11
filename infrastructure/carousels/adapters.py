@@ -91,10 +91,14 @@ class RealPublisher:
 		url = f"https://graph.facebook.com/{self._version}/{path.lstrip('/')}"
 		payload = dict(params or {})
 		payload["access_token"] = self._token
-		if method == "GET":
-			r = requests.get(url, params=payload, timeout=30)
-		else:
-			r = requests.post(url, data=payload, timeout=60)
+		try:
+			if method == "GET":
+				r = requests.get(url, params=payload, timeout=30)
+			else:
+				r = requests.post(url, data=payload, timeout=60)
+		except requests.RequestException as exc:
+			# its message quotes the request URL, access token included: never pass it on
+			raise PublishError(f"meta api request failed ({type(exc).__name__})") from None
 		if not r.ok:
 			raise PublishError(f"meta api {r.status_code}: {r.text}")
 		return r.json()
