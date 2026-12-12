@@ -30,6 +30,7 @@ class AuthorIn(CamelModel):
 
 
 class AuthorSection(CamelModel):
+	"""The author part of a profile, with author mode on."""
 	enabled: bool
 	pen_name: str
 	bio: str
@@ -51,15 +52,33 @@ class ReaderSection(CamelModel):
 	review_count: int
 
 
+class MemberSocial(CamelModel):
+	"""A member's follow counts and the viewer's ties to them: on profiles, and from PUT / DELETE
+	/members/{username}/follow."""
+	followers: int
+	following: int
+	snippets: int
+	# the viewer follows them
+	is_following: bool
+	# the viewer blocked them
+	blocked: bool
+	# they blocked the viewer
+	blocked_you: bool
+	# a family child: only their family sees them
+	child: bool
+
+
 class PublicProfile(CamelModel):
-	"""GET /profiles/{username}: shown when the member made their profile public, turned on
-	author mode, or is the viewer. `reader` only when public (or theirs); `author` with author mode."""
+	"""GET /profiles/{username}: for viewers who can see the member, once they've posted, made
+	their profile public or turned on author mode, or for the member themselves. `reader` only when
+	public (or theirs); `author` with author mode."""
 	person: Reviewer
 	is_me: bool
 	joined_at: str
 	profile_public: bool
 	reader: ReaderSection | None
 	author: AuthorSection | None
+	social: MemberSocial
 
 
 class PersonRow(Reviewer):
@@ -76,34 +95,53 @@ class People(CamelModel):
 # --- snippets ---
 
 
+SnippetKind = Literal["post", "reading", "published"]
+Reaction = Literal["like", "dislike"]
+
+
 class SnippetAuthor(Reviewer):
-	pen_name: str
+	# their pen name, for members with author mode on
+	pen_name: str | None = None
 
 
 class Snippet(CamelModel):
+	"""A post of up to 512 characters, or a status bookd wrote for the member: "reading" (they
+	started a book) or "published" (their book went into the catalog). A status has empty text and
+	a book; the app writes the sentence."""
 	id: str
+	kind: SnippetKind = "post"
 	text: str
-	# what the author is working on, in their words
-	working_title: str | None
-	# a catalog book the snippet is about, if any
+	# what the author is working on, in their words (older posts)
+	working_title: str | None = None
+	# a catalog book the snippet is about, while it's in the catalog
 	book: BookCard | None
 	comments_open: bool
 	comment_count: int
+	like_count: int = 0
+	dislike_count: int = 0
+	# the viewer's reaction
+	reaction: Reaction | None = None
+	# the viewer liked it (older builds read this)
+	liked: bool = False
 	created_at: str
 	edited_at: str | None
 	author: SnippetAuthor
 	mine: bool
 
 
+# The limits here are loose: the 512 limit runs on the cleaned text (trailing spaces gone, \r\n made
+# \n) and counts code points.
+
+
 class SnippetIn(CamelModel):
-	text: str = Field(max_length=4000)
+	text: str = Field(max_length=2000)
 	working_title: str = Field(default="", max_length=400)
 	book: str | None = Field(default=None, max_length=120)
 	comments_open: bool = True
 
 
 class SnippetPatch(CamelModel):
-	text: str | None = Field(default=None, max_length=4000)
+	text: str | None = Field(default=None, max_length=2000)
 	working_title: str | None = Field(default=None, max_length=400)
 	comments_open: bool | None = None
 
@@ -113,10 +151,39 @@ class Snippets(CamelModel):
 	next_offset: int | None
 
 
+class LikeState(CamelModel):
+	"""PUT / DELETE /books/{slug}/like, and /snippets/{sid}/like for older builds."""
+	liked: bool
+	likes: int
+
+
+class ReactionIn(CamelModel):
+	"""PUT /snippets/{sid}/reaction. null takes the reaction back."""
+	value: Reaction | None
+
+
+class ReactionState(CamelModel):
+	reaction: Reaction | None
+	like_count: int
+	dislike_count: int
+
+
+class LikedBook(BookCard):
+	liked_at: str
+
+
+class LikedBooks(CamelModel):
+	"""GET /me/likes/books, newest like first."""
+	books: list[LikedBook]
+	next_offset: int | None
+
+
 class Feed(CamelModel):
-	"""GET /feed: snippets from followed authors, newest first. Pass nextBefore as `before`."""
+	"""GET /feed, newest first. Pass nextBefore as `before`."""
 	snippets: list[Snippet]
 	next_before: str | None
+	# following: the people the viewer follows, and the viewer; everyone: every snippet they can see
+	scope: Literal["following", "everyone"]
 
 
 # --- comments ---
@@ -133,7 +200,8 @@ class Comment(CamelModel):
 
 
 class CommentIn(CamelModel):
-	text: str = Field(max_length=4000)
+	# loose, like SnippetIn: the 512 limit counts after cleaning
+	text: str = Field(max_length=2000)
 
 
 class Comments(CamelModel):
@@ -184,9 +252,17 @@ class AdminReports(CamelModel):
 
 
 class ReportResolveIn(CamelModel):
-	"""remove: take the content down (for a profile: author mode off and profile private) and close
-	every open report of it; dismiss: close this report."""
+	"""remove: take the content down (for a profile: author mode off, profile private and the member
+	suspended) and close every open report of it; dismiss: close this report."""
 	action: Literal["remove", "dismiss"]
+
+
+class MemberSuspension(CamelModel):
+	"""POST / DELETE /admin/members/{username}/suspend. A suspended member can't post, comment or
+	follow, and nobody sees their snippets or comments. It outlasts deleting their account."""
+	username: str
+	suspended: bool
+	suspended_at: str | None
 
 
 class SocialSettings(CamelModel):

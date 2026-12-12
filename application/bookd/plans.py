@@ -1,28 +1,21 @@
 """What a member's plan gives them right now.
 
-A member's stored plan is what they last bought (or Peach). What they get is the better of:
-- their own plan, while it lasts: a timed plan ends at `renews_at` (nothing renews by itself),
-  Lifetime and Peach never end;
-- Gold, while they belong to a family whose payer's Family Gold plan lasts.
+A member's stored plan is what they last set or bought: a tier, which may be a Duo or a Family. What
+they get is the better of:
+- their own plan, while it lasts: a paid plan ends at `renews_at` (nothing renews by itself); Casual
+  and Lifetime never end. A lapsed plan falls back to Casual. A lapsed Duo or Family keeps its members
+  and child accounts, but gives them nothing until the owner buys it again;
+- the owner's plan, while they belong to a Duo or Family whose owner's plan still runs.
 
-Every check of what a member may read, hear or lend goes through `effective`.
+Plans differ in books a month. A Duo's or Family's books are for everyone in it together: each book
+anyone in it adds uses one of the group's books for the month. Every check of how many books a member
+may add goes through `effective`; callers in one request work it out once and pass it down.
 """
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from domain.bookd.tiers import (
-	FREE_TIER,
-	LIFETIME_FOUNDER_PRICE,
-	LIFETIME_FOUNDER_SEATS,
-	LIFETIME_PRICE,
-	LIFETIME_TIER,
-	LIFETIME_YEARLY_BOOKS,
-	TIERS,
-	TierId,
-	sells,
-	tier_id,
-)
+from domain.bookd.tiers import FREE_TIER, SOLD_TERMS, TERM_DAYS, TIERS, TierId, add_period, plan_of, sells
 from infrastructure.persistence.bookd import get_reader_store
 from infrastructure.persistence.bookd_social import get_family_store
 
@@ -37,25 +30,59 @@ class Effective:
 	tier: TierId
 	# what they bought, lapsed or not
 	own_tier: TierId
-	# the term of what they bought (None on Peach and on plans from before terms)
-	term: str | None
-	# their own plan has run out (then `tier` is Peach unless a family covers them)
+	# their own plan is a Duo or Family (they own it)
+	family: bool
+	# their own paid plan ran out
 	expired: bool
-	# `tier` comes from a family they belong to, not from their own plan
+	# tier comes from a Duo or Family they belong to
 	via_family: bool
-	# the payer of the family they belong to, if any (whether or not its plan lasts)
+	# the owner of the Duo or Family they belong to, if any (whether or not that plan runs now)
 	family_owner: str | None
-	# a Lifetime member's yearly book cap applies; None otherwise
-	yearly_cap: int | None
+	# books a month at `tier`: on a Duo or Family, for everyone in it together. None = unlimited
+	adds: int | None
+	# the member draws on a Duo's or Family's books, shared with everyone in it
+	pooled: bool = False
+	# books the others in that Duo or Family added this month; 0 outside one
+	others_used: int = 0
+
+	@property
+	def allowance(self) -> int | None:
+		"""How many books the member's own count for the month may reach: the plan's books less what
+		the rest of their group used. May be below what they used already, when the group spent it."""
+		return None if self.adds is None else self.adds - self.others_used
+
+	def left(self, used: int) -> int | None:
+		"""Books still to add this month, given the member added `used`; None = unlimited."""
+		allowance = self.allowance
+		return None if allowance is None else max(0, allowance - used)
 
 
 def own_active(reader: dict, now: str | None = None) -> bool:
 	"""Whether the member's own plan still runs."""
-	tier = tier_id(reader.get("tier"))
-	if TIERS[tier].price == 0:
+	tier, _ = plan_of(reader)
+	if tier == FREE_TIER or reader.get("term") == "lifetime":
 		return True
 	renews = reader.get("renews_at")
+	# A paid plan with no end is Lifetime from before terms were stored.
 	return renews is None or renews > (now or _now_iso())
+
+
+def group_active(owner: dict | None, now: str | None = None) -> bool:
+	"""Whether `owner`'s Duo or Family gives its members anything now: a group plan that still runs."""
+	return bool(owner) and plan_of(owner)[1] and own_active(owner, now)  # type: ignore[arg-type]
+
+
+def _own_now(reader: dict, now: str) -> TierId:
+	"""The member's own tier if it still runs, else Casual."""
+	return plan_of(reader)[0] if own_active(reader, now) else FREE_TIER
+
+
+def _others_used(owner: str, sub: str) -> int:
+	"""Books everyone in `owner`'s group but `sub` added this month."""
+	period = add_period()
+	others = [owner, *(m["sub"] for m in get_family_store().members(owner))]
+	readers = get_reader_store().get_many_by_sub([s for s in others if s != sub])
+	return sum(len((r.get("adds") or {}).get(period, [])) for r in readers.values())
 
 
 def effective(reader: dict | None, now: str | None = None) -> Effective | None:
@@ -63,28 +90,38 @@ def effective(reader: dict | None, now: str | None = None) -> Effective | None:
 	if reader is None:
 		return None
 	now = now or _now_iso()
-	own = tier_id(reader.get("tier"))
+	sub = reader["sub"]
+	own, family = plan_of(reader)
 	active = own_active(reader, now)
 	best: TierId = own if active else FREE_TIER
+	# whose group's books the member draws on, if anyone's
+	pool: str | None = sub if family and active else None
 
-	membership = get_family_store().membership(reader["sub"])
+	membership = get_family_store().membership(sub)
 	owner = membership.get("family") if membership else None
+	if owner == sub:
+		owner = None
 	via_family = False
-	if owner and owner != reader["sub"]:
+	if owner:
 		payer = get_reader_store().get_by_sub(owner)
-		if payer and tier_id(payer.get("tier")) == "family" and own_active(payer, now):
-			if TIERS["gold"].rank > TIERS[best].rank:
-				best, via_family = "gold", True
+		# A group stands while the owner's stored plan is a Duo or Family, lapsed or not; it gives
+		# its plan only while that plan runs.
+		if payer and plan_of(payer)[1]:
+			theirs = _own_now(payer, now)
+			if TIERS[theirs].rank > TIERS[best].rank:
+				best, via_family = theirs, True
+				pool = owner if TIERS[theirs].group else None
 
-	lifetime = active and reader.get("term") == "lifetime" and not via_family
 	return Effective(
 		tier=best,
 		own_tier=own,
-		term=reader.get("term"),
+		family=family,
 		expired=not active,
 		via_family=via_family,
 		family_owner=owner,
-		yearly_cap=LIFETIME_YEARLY_BOOKS if lifetime else None,
+		adds=TIERS[best].adds,
+		pooled=pool is not None,
+		others_used=_others_used(pool, sub) if pool else 0,
 	)
 
 
@@ -93,34 +130,25 @@ def tier_of(reader: dict | None) -> TierId | None:
 	return e.tier if e else None
 
 
-def lifetime_price() -> tuple[int, bool]:
-	"""(price in paise, whether it is the founder price): founder until LIFETIME_FOUNDER_SEATS are sold."""
-	sold = get_reader_store().count_term("lifetime")
-	founder = sold < LIFETIME_FOUNDER_SEATS
-	return (LIFETIME_FOUNDER_PRICE if founder else LIFETIME_PRICE), founder
-
-
-def price_of(tier: str, term: str) -> int:
-	"""What (tier, term) costs now, in paise. Raises ValueError if it isn't sold."""
-	if not sells(tier, term):
-		raise ValueError(f"{tier} isn't sold {term}.")
-	t = TIERS[tier]  # type: ignore[index]
-	if term == "lifetime":
-		return lifetime_price()[0]
-	if term == "annual":
-		return t.annual_price  # type: ignore[return-value]
-	return t.price
+def price_of(tier: str, term: str = "monthly") -> int:
+	"""What one term of `tier` costs, in paise. Raises ValueError for an unknown tier or a term that
+	isn't sold."""
+	if tier not in TIERS:
+		raise ValueError(f"There's no plan called {tier}.")
+	if term not in SOLD_TERMS:
+		raise ValueError(f"Plans are sold monthly, yearly or for life, not {term}.")
+	return TIERS[tier].price_for(term)  # type: ignore[index]
 
 
 def offers() -> list[dict]:
-	"""Every (tier, term) on sale with its price, for the plan picker."""
+	"""Everything on sale: each paid plan for a month, a year (10 months' price) or for life (60
+	months' price, paid once), and Casual, which costs nothing. days is None for Lifetime."""
 	out = []
 	for t in TIERS.values():
 		if t.price == 0:
+			out.append({"tier": t.id, "term": "monthly", "price": 0, "days": None})
 			continue
-		out.append({"tier": t.id, "term": "monthly", "price": t.price, "days": 30, "founder": False})
-		if t.annual_price is not None:
-			out.append({"tier": t.id, "term": "annual", "price": t.annual_price, "days": 365, "founder": False})
-	price, founder = lifetime_price()
-	out.append({"tier": LIFETIME_TIER, "term": "lifetime", "price": price, "days": None, "founder": founder})
+		for term in SOLD_TERMS:
+			if sells(t.id, term):
+				out.append({"tier": t.id, "term": term, "price": t.price_for(term), "days": TERM_DAYS.get(term)})
 	return out

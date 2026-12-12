@@ -24,6 +24,26 @@ from api.projects import router as projects
 from api.scan import router as scan
 from infrastructure.config import get_settings
 
+
+def _log_egress_ip() -> None:
+    """Print the public IP this server's outgoing connections come from, once at startup, so it
+    can be checked against MongoDB Atlas's IP access list. Runs in the background; never blocks
+    startup or fails it."""
+    import threading
+    import urllib.request
+
+    def run() -> None:
+        try:
+            with urllib.request.urlopen("https://api.ipify.org", timeout=5) as r:
+                print(f"[startup] egress IP: {r.read().decode().strip()}", flush=True)
+        except Exception as exc:  # no network, or the lookup service is down
+            print(f"[startup] egress IP lookup failed: {exc}", flush=True)
+
+    threading.Thread(target=run, daemon=True).start()
+
+
+_log_egress_ip()
+
 app = FastAPI(
     title="drexapi",
     version="1.0.0",

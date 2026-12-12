@@ -1,5 +1,6 @@
-"""/bookd/studio: the author studio, for members with author mode on; and /bookd/admin/manuscripts,
-where admins review what authors send. Shares the error shape, auth and rate limits of router.py."""
+"""/bookd/studio: the author studio, for members with author mode on who aren't family children; and
+/bookd/admin/manuscripts, where admins review what authors send. Shares the error shape, auth and
+rate limits of router.py."""
 
 import re
 
@@ -11,7 +12,7 @@ from api.bookd.router import PREFIX, BookdError, _app, member, rate_limit
 from api.bookd.schemas import ApiError, Ok
 from api.bookd.schemas import studio as s
 from api.deps import Principal
-from application.bookd import studio
+from application.bookd import social, studio
 from application.bookd.service import Bookd
 
 _ERR = {"model": ApiError}
@@ -31,7 +32,9 @@ _STUDIO = (studio.StudioInvalid, studio.StudioNotFound, studio.StudioConflict)
 
 
 def author(p: Principal = Depends(member), app: Bookd = Depends(_app)) -> Principal:
-	"""A member with author mode on."""
+	"""A member with author mode on. A family child gets 403 child, whatever their author mode."""
+	if social.is_child(p.sub):
+		raise BookdError(403, "forbidden", "The studio isn't open to child accounts.", "child")
 	reader = app.ensure(p.sub)
 	if not (reader.get("author") or {}).get("enabled"):
 		raise BookdError(409, "author_mode_off", "Turn on author mode to use the studio.")

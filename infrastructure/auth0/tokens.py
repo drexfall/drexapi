@@ -163,11 +163,11 @@ def verify_token(token: str, settings: Settings) -> Principal:
         signing_key = _jwks_cache(settings).client().get_signing_key_from_jwt(token).key
     except Auth0Error:
         raise
-    except TimeoutError:
-        log.info("Auth server couldn't be reached in time")
-
+    except TimeoutError as exc:
+        log.warning("JWKS signing key lookup timed out")
+        raise Auth0Error("Could not verify token") from exc
     except Exception as exc:
-        log.info("JWKS signing key lookup failed: %s", exc)
+        log.warning("JWKS signing key lookup failed: %s", exc)
         raise Auth0Error("Invalid token") from exc
 
     try:

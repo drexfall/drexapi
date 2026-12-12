@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 
 from application.bookd import queries
 from application.bookd.visibility import clean_tags, tags_of
-from domain.bookd.tiers import TIERS, tier_id
+from domain.bookd.tiers import TIER_IDS, TIERS, plan_of
 from infrastructure.persistence.bookd import (
     get_catalog_store,
     get_progress_store,
@@ -66,17 +66,19 @@ def stats(days: int) -> dict:
         for d in _days(days)
     ]
 
-    tiers = {}
-    for t, n in readers.tiers().items():
-        tid = tier_id(t)
-        tiers[tid] = tiers.get(tid, 0) + n
+    # Stored plans come grouped by (tier, plan_v, family): ids without plan_v are from before plans
+    # v2, so each group maps through plan_of before they're added up.
+    tiers: dict[str, int] = {}
+    for g in readers.tiers():
+        key = plan_of(g)[0]
+        tiers[key] = tiers.get(key, 0) + g["n"]
     books = queries._books()
     every = list(EVENT_TYPES)
     return {
         "days": days,
         "totals": {
             "members": readers.count(),
-            "paid_members": sum(n for t, n in tiers.items() if t in TIERS and TIERS[t].price > 0),
+            "paid_members": sum(n for t, n in tiers.items() if TIERS[t].price > 0),
             "active_readers": ev.readers(days),
             "reviews": get_review_store().total(),
             "books": len(books),
@@ -87,8 +89,8 @@ def stats(days: int) -> dict:
             "new_messages": sum(get_message_store().counts().values()),
         },
         "members_by_tier": [
-            {"tier": t, "name": TIERS[t].name if t in TIERS else t, "n": n}
-            for t, n in sorted(tiers.items(), key=lambda kv: -kv[1])
+            {"tier": t, "family": TIERS[t].group, "name": TIERS[t].name, "n": n}
+            for t, n in sorted(tiers.items(), key=lambda kv: (-kv[1], TIER_IDS.index(kv[0])))
         ],
         "series": series,
         "top_books": _titled(ev.top(days, "book", ["book_view"], 10)),
@@ -104,19 +106,23 @@ def stats(days: int) -> dict:
     }
 
 
-def members(offset: int, limit: int, profile_of) -> dict:
-    """Members newest first, with their profile (`profile_of(sub)`), plan, reviews and last read."""
+def members(offset: int, limit: int, profile_of, suspended_of=None) -> dict:
+    """Members newest first, with their profile (`profile_of(sub)`), stored plan, reviews, last read,
+    and whether they're suspended (`suspended_of(sub)`)."""
     readers = get_reader_store()
     rows = []
     for r in readers.page(offset, limit + 1)[:limit]:
         profile = profile_of(r["sub"]) or {}
         last = get_progress_store().recent(r["sub"], 1)
+        tier, family = plan_of(r)
         rows.append({
             "id": r["id"],
             "email": profile.get("email"),
             "username": profile.get("username"),
             "name": profile.get("display_name"),
-            "tier": tier_id(r["tier"]),
+            "tier": tier,
+            "family": family,
+            "suspended": bool(suspended_of(r["sub"])) if suspended_of else False,
             "joined_at": r["created_at"],
             "last_read_at": last[0]["updated_at"] if last else None,
             "library": len(r.get("my_list") or []),

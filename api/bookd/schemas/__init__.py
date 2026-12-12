@@ -7,6 +7,7 @@ from api.bookd.schemas.admin import (
 	AdminStats,
 	GeoRule,
 )
+from api.bookd.schemas.age_in import AgeIn
 from api.bookd.schemas.api_error import ApiError
 from api.bookd.schemas.book_card import BookCard
 from api.bookd.schemas.book_detail import BookDetail
@@ -38,6 +39,7 @@ from api.bookd.schemas.newsletter_in import NewsletterIn
 from api.bookd.schemas.ok import Ok
 from api.bookd.schemas.payment_proof_in import PaymentProofIn
 from api.bookd.schemas.plan import Plan, PlanOffer, Plans
+from api.bookd.schemas.privacy_in import PrivacyIn
 from api.bookd.schemas.progress import Progress
 from api.bookd.schemas.progress_in import ProgressIn
 from api.bookd.schemas.rating_summary import RatingSummary, TagSummary
@@ -55,6 +57,9 @@ from api.bookd.schemas.social import (
 	CommentIn,
 	Comments,
 	Feed,
+	LikedBook,
+	LikedBooks,
+	LikeState,
 	People,
 	PersonRow,
 	ProfileIn,
@@ -77,6 +82,7 @@ from api.bookd.schemas.usage import Usage
 from api.bookd.schemas.user import OwnAuthor, User
 
 __all__ = [
+	"AgeIn",
 	"AdminBook",
 	"AdminBookPatch",
 	"AdminBooks",
@@ -138,6 +144,7 @@ __all__ = [
 	"Plan",
 	"PlanOffer",
 	"Plans",
+	"PrivacyIn",
 	"ProfileIn",
 	"Progress",
 	"ProgressIn",
@@ -150,6 +157,9 @@ __all__ = [
 	"ReviewIn",
 	"Reviewer",
 	"SearchResults",
+	"LikedBook",
+	"LikedBooks",
+	"LikeState",
 	"Snippet",
 	"SnippetIn",
 	"SnippetPatch",

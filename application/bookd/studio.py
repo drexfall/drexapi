@@ -1,7 +1,8 @@
 """The author studio: authors write, import and edit their books here, then send them to the admins,
 who publish them into the catalog or send them back with a note.
 
-- Only members with author mode on have a studio (author mode needs a confirmed 18+).
+- Only members with author mode on have a studio (author mode needs a confirmed 18+). Family
+  children have none.
 - A manuscript's status:
     draft              being written; also a published book with edits not yet sent
     in_review          with the admins; no edits until they answer or the author withdraws it
@@ -10,7 +11,8 @@ who publish them into the catalog or send them back with a note.
 - `live`: some version is in the catalog. Editing a live book doesn't touch the catalog; the next
   approval replaces it. Unpublishing switches the catalog book off; it comes back through review.
 - On approval the text is copied into the catalog like any imported book (chapter text to R2 when
-  configured) under a slug made from the title, kept from the first approval on.
+  configured) under a slug made from the title, kept from the first approval on. The first
+  approval also posts "published a new book" to the author's followers (social.post_status).
 - Pictures (illustrations in chapters, a page background of the author's own) are uploaded to the
   book first: resized, stripped of their metadata (camera, place) and listed on the manuscript, and
   only pictures on that list can appear in it. They go through review with everything else.
@@ -22,6 +24,7 @@ import base64
 import binascii
 import hashlib
 import io
+import logging
 import re
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
@@ -73,6 +76,8 @@ _KINDS = {"book_view": "views", "read": "reads", "download": "downloads", "share
 STATUSES = ("draft", "in_review", "changes_requested", "published")
 # Shorter than a book's slug could ever be: the app opens `local-...` slugs from the phone.
 _RESERVED_PREFIXES = ("local-",)
+
+log = logging.getLogger(__name__)
 
 
 class StudioInvalid(ValueError):
@@ -936,10 +941,38 @@ def _delete(doc: dict) -> None:
 	_store().delete(doc["id"])
 
 
+def hide_owner(sub: str, hidden: bool) -> None:
+	"""Deactivation takes the member's published books out of the catalog; reactivation brings back
+	the ones it took (not those an admin or the author switched off)."""
+	catalog = get_catalog_store()
+	changed = False
+	for doc in _store().by_owner(sub):
+		slug = doc.get("slug")
+		book = catalog.book(slug) if doc.get("live") and slug else None
+		if not book:
+			continue
+		if hidden and not book.get("disabled"):
+			catalog.update_book(slug, {"disabled": True, "hidden_with_owner": True})
+			changed = True
+		elif not hidden and book.get("hidden_with_owner"):
+			catalog.update_book(slug, {"disabled": False, "hidden_with_owner": False})
+			changed = True
+	if changed:
+		queries.refresh_books()
+
+
 def erase_owner(sub: str) -> None:
 	"""The member deleted their bookd account: their manuscripts and published books go too."""
 	for doc in _store().by_owner(sub):
 		_delete(doc)
+
+
+def owner_of(slug: str) -> str | None:
+	"""The sub of a catalog book's author, from its manuscript; None for books bookd imported."""
+	b = queries._books_by_slug().get(slug) or get_catalog_store().book(slug)
+	mid = (b or {}).get("manuscript")
+	doc = _store().get(mid) if mid else None
+	return doc["owner"] if doc else None
 
 
 # --- the admins' side ---
@@ -1010,6 +1043,7 @@ def approve(mid: str) -> dict:
 	]
 	catalog = get_catalog_store()
 	old = catalog.book(slug)
+	first = old is None and not doc.get("published_at")
 	# Chapters first: a reader never sees a book doc pointing at missing chapters.
 	catalog.replace_chapters(slug, chapters)
 	catalog.upsert_book({
@@ -1054,6 +1088,12 @@ def approve(mid: str) -> dict:
 		"changed_since_publish": False,
 	})
 	store.save(doc)
+	if first:
+		# The book is out whatever happens here: a failed status mustn't undo the approval.
+		try:
+			social.post_status("published", doc["owner"], slug)
+		except Exception:
+			log.exception("studio: couldn't post the published status for %s", slug)
 	return _with_author(doc, view(doc))
 
 

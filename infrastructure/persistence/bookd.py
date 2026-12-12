@@ -85,11 +85,13 @@ class InMemoryReaderStore:
 	def count(self) -> int:
 		return len(self._docs)
 
-	def tiers(self) -> dict[str, int]:
-		out: dict[str, int] = {}
+	def tiers(self) -> list[dict]:
+		"""[{tier, plan_v, family, n}]: members per stored plan, as stored (see MongoReaderStore.tiers)."""
+		out: dict[tuple, int] = {}
 		for d in self._docs.values():
-			out[d["tier"]] = out.get(d["tier"], 0) + 1
-		return out
+			key = (d.get("tier"), d.get("plan_v"), d.get("family"))
+			out[key] = out.get(key, 0) + 1
+		return [{"tier": t, "plan_v": v, "family": f, "n": n} for (t, v, f), n in out.items()]
 
 	def signups(self, since: str) -> list[dict]:
 		"""[{day, n}]: members who joined on each day since `since` (ISO)."""
@@ -103,8 +105,18 @@ class InMemoryReaderStore:
 		rows = sorted(self._docs.values(), key=lambda d: d["created_at"], reverse=True)
 		return [dict(d) for d in rows[offset : offset + limit]]
 
-	def count_term(self, term: str) -> int:
-		return sum(1 for d in self._docs.values() if d.get("term") == term)
+	# --- plans v2 migration (application.bookd.migrate_plans) ---
+
+	def count_legacy(self, legacy: str) -> int:
+		return sum(1 for d in self._docs.values() if d.get("tier") == legacy and "plan_v" not in d)
+
+	def migrate_legacy(self, legacy: str, tier: str, family: bool) -> int:
+		n = 0
+		for d in self._docs.values():
+			if d.get("tier") == legacy and "plan_v" not in d:
+				d.update(tier=tier, family=family, plan_v=2)
+				n += 1
+		return n
 
 	def get_many_by_sub(self, subs: list[str]) -> dict[str, dict]:
 		want = set(subs)
@@ -180,10 +192,13 @@ class InMemoryProgressStore:
 	def __init__(self) -> None:
 		self._docs: dict[tuple[str, str], dict] = {}
 
-	def put(self, sub: str, book: str, chapter_idx: int, paragraph: int) -> None:
+	def put(self, sub: str, book: str, chapter_idx: int, paragraph: int) -> bool:
+		"""True when this is the member's first place in the book."""
+		new = (sub, book) not in self._docs
 		self._docs[(sub, book)] = {
 			"sub": sub, "book": book, "chapter_idx": chapter_idx, "paragraph": paragraph, "updated_at": _now(),
 		}
+		return new
 
 	def get(self, sub: str, book: str) -> dict | None:
 		d = self._docs.get((sub, book))
@@ -233,8 +248,13 @@ class MongoReaderStore:
 	def count(self) -> int:
 		return self._coll.count_documents({})
 
-	def tiers(self) -> dict[str, int]:
-		return {r["_id"]: r["n"] for r in self._coll.aggregate([{"$group": {"_id": "$tier", "n": {"$sum": 1}}}])}
+	def tiers(self) -> list[dict]:
+		"""[{tier, plan_v, family, n}]: members per stored plan. Grouped by plan_v too, since an id
+		without plan_v is from before plans v2 ("gold" was the ₹249 plan): tiers.plan_of tells them apart."""
+		rows = self._coll.aggregate([
+			{"$group": {"_id": {"tier": "$tier", "plan_v": "$plan_v", "family": "$family"}, "n": {"$sum": 1}}},
+		])
+		return [{**r["_id"], "n": r["n"]} for r in rows]
 
 	def signups(self, since: str) -> list[dict]:
 		rows = self._coll.aggregate([
@@ -247,9 +267,18 @@ class MongoReaderStore:
 	def page(self, offset: int, limit: int) -> list[dict]:
 		return list(self._coll.find({}, _NO_ID).sort("created_at", -1).skip(offset).limit(limit))
 
-	def count_term(self, term: str) -> int:
-		"""Members whose current plan was bought for `term` (e.g. lifetime, for founder pricing)."""
-		return self._coll.count_documents({"term": term})
+	# --- plans v2 migration (application.bookd.migrate_plans) ---
+
+	def count_legacy(self, legacy: str) -> int:
+		return self._coll.count_documents({"tier": legacy, "plan_v": {"$exists": False}})
+
+	def migrate_legacy(self, legacy: str, tier: str, family: bool, duo: bool = False) -> int:
+		"""Rewrite docs still holding a pre-v2 id. The plan_v filter leaves docs written since the deploy
+		alone: a v2 "family" is already today's Family."""
+		return self._coll.update_many(
+			{"tier": legacy, "plan_v": {"$exists": False}},
+			{"$set": {"tier": tier, "family": family, "duo": duo, "plan_v": 2}},
+		).modified_count
 
 	def get_many_by_sub(self, subs: list[str]) -> dict[str, dict]:
 		if not subs:
@@ -415,12 +444,14 @@ class MongoProgressStore:
 		self._coll.create_index([("sub", ASCENDING), ("book", ASCENDING)], unique=True)
 		self._coll.create_index([("sub", ASCENDING), ("updated_at", DESCENDING)])
 
-	def put(self, sub: str, book: str, chapter_idx: int, paragraph: int) -> None:
-		self._coll.update_one(
+	def put(self, sub: str, book: str, chapter_idx: int, paragraph: int) -> bool:
+		"""True when this is the member's first place in the book (the upsert made the row)."""
+		res = self._coll.update_one(
 			{"sub": sub, "book": book},
 			{"$set": {"chapter_idx": chapter_idx, "paragraph": paragraph, "updated_at": _now()}},
 			upsert=True,
 		)
+		return res.upserted_id is not None
 
 	def get(self, sub: str, book: str) -> dict | None:
 		return self._coll.find_one({"sub": sub, "book": book}, _NO_ID)
@@ -472,7 +503,7 @@ class InMemoryReviewStore:
 		return sorted((dict(d) for d in docs), key=lambda d: d["updated_at"], reverse=True)
 
 	def for_book(self, book: str, offset: int, limit: int, exclude_sub: str | None = None) -> list[dict]:
-		docs = [d for (s, b), d in self._docs.items() if b == book and s != exclude_sub and d.get("text")]
+		docs = [d for (s, b), d in self._docs.items() if b == book and s != exclude_sub and d.get("text") and not d.get("hidden")]
 		return self._newest(docs)[offset : offset + limit]
 
 	def summary(self, book: str) -> dict:
@@ -483,7 +514,7 @@ class InMemoryReviewStore:
 				tags.setdefault(t["tag"], []).append(t["rating"])
 		return _summary(
 			[d["rating"] for d in docs if d.get("rating") is not None],
-			sum(1 for d in docs if d.get("text")),
+			sum(1 for d in docs if d.get("text") and not d.get("hidden")),
 			tags,
 		)
 
@@ -500,6 +531,11 @@ class InMemoryReviewStore:
 		for (s, _), d in self._docs.items():
 			if s == sub:
 				d["reviewer"] = dict(reviewer)
+
+	def set_hidden(self, sub: str, hidden: bool) -> None:
+		for (s, _), d in self._docs.items():
+			if s == sub:
+				d["hidden"] = hidden
 
 	def delete_all(self, sub: str) -> None:
 		for key in [k for k in self._docs if k[0] == sub]:
@@ -529,7 +565,7 @@ class MongoReviewStore:
 		return self._coll.delete_one({"sub": sub, "book": book}).deleted_count > 0
 
 	def for_book(self, book: str, offset: int, limit: int, exclude_sub: str | None = None) -> list[dict]:
-		q: dict = {"book": book, "text": {"$gt": ""}}
+		q: dict = {"book": book, "text": {"$gt": ""}, "hidden": {"$ne": True}}
 		if exclude_sub:
 			q["sub"] = {"$ne": exclude_sub}
 		return list(self._coll.find(q, _NO_ID).sort("updated_at", -1).skip(offset).limit(limit))
@@ -548,7 +584,7 @@ class MongoReviewStore:
 			{"$group": {"_id": {"tag": "$tags.tag", "r": "$tags.rating"}, "n": {"$sum": 1}}},
 		]):
 			tags.setdefault(row["_id"]["tag"], []).extend([int(row["_id"]["r"])] * int(row["n"]))
-		with_text = self._coll.count_documents({"book": book, "text": {"$gt": ""}})
+		with_text = self._coll.count_documents({"book": book, "text": {"$gt": ""}, "hidden": {"$ne": True}})
 		return _summary(ratings, with_text, tags)
 
 	def by_sub(self, sub: str, offset: int, limit: int) -> list[dict]:
@@ -562,6 +598,10 @@ class MongoReviewStore:
 
 	def set_reviewer(self, sub: str, reviewer: dict) -> None:
 		self._coll.update_many({"sub": sub, "reviewer": {"$ne": reviewer}}, {"$set": {"reviewer": reviewer}})
+
+	def set_hidden(self, sub: str, hidden: bool) -> None:
+		"""Deactivation hides the member's reviews from book pages; ratings still count."""
+		self._coll.update_many({"sub": sub}, {"$set": {"hidden": hidden}})
 
 	def delete_all(self, sub: str) -> None:
 		self._coll.delete_many({"sub": sub})
@@ -596,6 +636,48 @@ class MongoNewsletterStore:
 def get_newsletter_store() -> InMemoryNewsletterStore | MongoNewsletterStore:
 	s = get_settings()
 	return MongoNewsletterStore(s) if s.mongo_uri else InMemoryNewsletterStore()
+
+
+# --- payments ---
+
+
+class PaymentStore:
+	"""`bookd_payments`: each Razorpay order that granted a plan, keyed by order id. confirm() records
+	the order before it grants anything, so the same payment proof can't extend a plan twice."""
+
+	def __init__(self) -> None:
+		# The social collection layer, used as is: it runs the same on Mongo and in memory. This
+		# store isn't registered in bookd_social's _CLASSES.
+		from infrastructure.persistence.bookd_social import ASC, _coll
+
+		self._c = _coll("bookd_payments", [([("sub", ASC), ("created_at", ASC)], {})])
+
+	def record(self, order_id: str, sub: str, payment_id: str, grant: dict) -> bool:
+		"""True when the order is new. False when it was recorded already: nothing changes."""
+		doc = {"id": order_id, "sub": sub, "payment_id": payment_id, **grant, "created_at": _now()}
+		try:
+			self._c.insert(doc)
+		except KeyError:  # in memory
+			return False
+		except Exception as exc:
+			from pymongo.errors import DuplicateKeyError
+
+			if isinstance(exc, DuplicateKeyError):
+				return False
+			raise
+		return True
+
+	def get(self, order_id: str) -> dict | None:
+		return self._c.get(order_id)
+
+	def forget(self, order_id: str) -> None:
+		"""Undo record() when granting the plan failed, so the member can verify again."""
+		self._c.delete_many({"id": order_id})
+
+
+@lru_cache
+def get_payment_store() -> PaymentStore:
+	return PaymentStore()
 
 
 # --- selection ---

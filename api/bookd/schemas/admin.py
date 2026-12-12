@@ -39,7 +39,11 @@ class AdminMember(CamelModel):
 	email: str | None
 	username: str | None
 	name: str | None
+	# their stored plan, lapsed or not, in v2 ids
 	tier: str
+	family: bool = False
+	# a moderator suspended them: they can't post or comment
+	suspended: bool = False
 	joined_at: str
 	last_read_at: str | None
 	library: int
@@ -66,6 +70,8 @@ class BookCount(CamelModel):
 
 class TierCount(CamelModel):
 	tier: str
+	# the plan covers a family: counted apart from the same tier for one
+	family: bool = False
 	name: str
 	n: int
 

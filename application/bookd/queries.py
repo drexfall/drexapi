@@ -3,6 +3,7 @@ import threading
 import time
 import zlib
 
+from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from application.bookd import plans, reviews
@@ -10,14 +11,12 @@ from application.bookd.goodreads import CatalogIndex
 from application.bookd.visibility import available, tag_slug, tags_of
 from domain.bookd import languages
 from domain.bookd.tiers import (
-    TIERS,
-    Access,
-    cap_period,
-    chapter_lock,
-    monthly_unlocks,
-    narration_lock,
-    tier_id,
-    unlock_period,
+    PREVIEW_CHAPTERS,
+    duo_of,
+    LockReason,
+    TierId,
+    add_period,
+    period_resets_on,
 )
 from infrastructure.bookd.media import playable_url
 from infrastructure.persistence.bookd import (
@@ -25,7 +24,7 @@ from infrastructure.persistence.bookd import (
     get_progress_store,
     get_review_store,
 )
-from infrastructure.persistence.bookd_social import get_lend_store
+from infrastructure.persistence.bookd_social import get_lend_store, get_like_store
 
 GENRE_ROWS = [
     "Classics",
@@ -48,8 +47,12 @@ GENRE_ROWS = [
 ]
 SEARCH_LIMIT = 50
 CONTINUE_LIMIT = 20
-# A home row shows this many books; a bigger shelf shows a different selection each day.
+# A home row holds this many books; a bigger shelf shows a different selection each day.
 ROW_LIMIT = 40
+# Home is sent a few rows at a time and each row a few books at a time (the app asks for more as
+# the reader scrolls down or along a row). These are the most one request may ask for.
+CATALOG_ROWS_MAX = 50
+ROW_PAGE_MAX = ROW_LIMIT
 # The card list is read on every home-screen load; the catalog changes only when the importer runs.
 _BOOKS_TTL = 300
 _books_cache: tuple[float, list[dict]] = (0.0, [])
@@ -131,35 +134,109 @@ def _shelf(books: list[dict], key: str, day: int) -> list[dict]:
     return sorted(pick, key=lambda b: not b.get("cover_url"))
 
 
-def access_for(reader: dict | None, book: str) -> Access:
-    """What the member may open of `book` now: their effective plan (expiry and family counted),
-    plus a book unlocked this month or lent to them."""
+@dataclass(frozen=True)
+class Access:
+    """What a member may open of one book now."""
+
+    # their effective tier; None when signed out
+    tier: TierId | None
+    in_library: bool
+    # the member wrote this book (studio.owner_of)
+    owner: bool
+    # an active claimed lend
+    lent: bool
+    # books still to add this month (a Duo's or Family's, shared); None = unlimited
+    adds_left: int | None
+    # 0 when the book is in adds[this month], else 1
+    add_cost: int
+    # "needed" | "pending" | None (sharing.approval_for)
+    approval: str | None
+    # someone in the member's Duo or Family shares this book with them (sharing.shared_by)
+    shared: bool = False
+
+
+_GUEST = Access(tier=None, in_library=False, owner=False, lent=False, adds_left=None, add_cost=1, approval=None)
+
+
+def chapter_lock(access: Access, idx: int) -> LockReason | None:
+    """None when chapter `idx` opens, else why it doesn't. Narration track `idx` follows the same rule."""
+    if idx < PREVIEW_CHAPTERS:
+        return None
+    if access.tier is None:
+        return "sign_in"
+    if access.in_library or access.owner or access.lent or access.shared:
+        return None
+    if access.add_cost == 0 or access.approval is not None:
+        return "unlock"
+    return "limit_reached" if access.adds_left is not None and access.adds_left <= 0 else "unlock"
+
+
+def adds_this_month(reader: dict, period: str | None = None) -> list[str]:
+    """Books the member added in `period` (this month by default). Docs from before plans v2 have none."""
+    return (reader.get("adds") or {}).get(period or add_period(), [])
+
+
+def in_library(reader: dict | None, book: str) -> bool:
+    return bool(reader) and any(i["book"] == book for i in reader["my_list"])
+
+
+def access_for(reader: dict | None, book: str, e: plans.Effective | None = None) -> Access:
+    """What the member may open of `book` now: anything in their library, their own books and active
+    lends; past the preview, anything else waits on an add. `e` is the member's effective plan, when
+    the caller has it already."""
     if reader is None:
-        return Access(tier=None)
-    tier = plans.tier_of(reader) or "peach"
-    used = reader["unlocks"].get(unlock_period(), [])
-    unlocked = book in used
-    if not unlocked and TIERS[tier].chapters is not None:
-        unlocked = get_lend_store().active_for(
-            reader["sub"], book, datetime.now(timezone.utc).isoformat()
-        )
-    return Access(tier=tier, unlocked=unlocked, unlocks_used=len(used))
+        return _GUEST
+    # Imported here: studio and sharing import this module.
+    from application.bookd import sharing, studio
+
+    e = e or plans.effective(reader)
+    sub = reader["sub"]
+    used = adds_this_month(reader)
+    mine = in_library(reader, book)
+    owner = not mine and studio.owner_of(book) == sub
+    lent = not (mine or owner) and get_lend_store().active_for(
+        sub, book, datetime.now(timezone.utc).isoformat()
+    )
+    shared = not (mine or owner or lent) and sharing.shared_by(sub, book) is not None
+    return Access(
+        tier=e.tier,
+        in_library=mine,
+        owner=owner,
+        lent=lent,
+        adds_left=e.left(len(used)),
+        add_cost=0 if book in used else 1,
+        # Nothing to approve for a book they have, wrote or get shared.
+        approval=None if (mine or owner or shared) else sharing.approval_for(sub, book),
+        shared=shared,
+    )
 
 
-def usage_for(reader: dict) -> dict:
-    period = unlock_period()
-    e = plans.effective(reader)
-    tier = e.tier if e else tier_id(reader["tier"])
-    allowed = monthly_unlocks(tier)
-    year = cap_period()
+# Old app builds show unlocksAllowed in their copy and read null as 0; this stands for unlimited.
+UNLIMITED_FOR_OLD_BUILDS = 9999
+
+
+def usage_for(reader: dict, e: plans.Effective | None = None) -> dict:
+    """Books added this month against the plan's allowance, plus the old unlock and lend fields,
+    filled for app builds still in the stores. In a Duo or Family the allowance is the group's, and
+    pool_used counts what everyone in it added."""
+    e = e or plans.effective(reader)
+    period = add_period()
+    used = len(adds_this_month(reader, period))
+    allowed = e.adds
+    pool_used = used + e.others_used
     return {
         "period": period,
-        "unlocks_used": 0 if allowed == 0 else len(reader["unlocks"].get(period, [])),
-        "unlocks_allowed": allowed,
-        "lends_used": get_lend_store().count_period(reader["sub"], period),
-        "lends_allowed": TIERS[tier].lends,
-        "books_this_year": len(reader["unlocks"].get(year, [])) if e and e.yearly_cap else None,
-        "yearly_cap": e.yearly_cap if e else None,
+        "adds_used": used,
+        "adds_allowed": allowed,
+        "pooled": e.pooled,
+        "pool_used": pool_used,
+        "resets_on": period_resets_on(period),
+        # Old builds show allowed less used, so they get the group's count.
+        "unlocks_used": pool_used,
+        "unlocks_allowed": UNLIMITED_FOR_OLD_BUILDS if allowed is None else allowed,
+        # Lending has ended.
+        "lends_used": 0,
+        "lends_allowed": 0,
     }
 
 
@@ -180,18 +257,26 @@ def me(
     *, user_id: str, email: str | None, name: str, reader: dict,
     avatar_url: str | None = None, username: str | None = None, is_admin: bool = False,
 ) -> dict:
+    # Imported here: sharing imports this module.
+    from application.bookd import sharing
+
     e = plans.effective(reader)
+    state = sharing.member_state(reader["sub"])
+    share = reader.get("share_reading")
     return {
         "user": {
             "id": user_id,
             "email": email or None,
             "name": name,
-            # what they get now: a lapsed plan shows Peach, a family member shows Gold
+            # what they get now: a lapsed plan shows Casual, a group member the Duo's or Family's plan
             "tier": e.tier,
             # what they bought
             "own_tier": e.own_tier,
-            "term": e.term,
-            "renews_at": reader["renews_at"],
+            "family": e.family,
+            # their own plan is a Duo (follows from own_tier; kept for older builds)
+            "duo": duo_of(reader),
+            "term": reader.get("term"),
+            "renews_at": reader.get("renews_at"),
             "expired": e.expired,
             "via_family": e.via_family,
             "avatar_url": avatar_url or None,
@@ -200,8 +285,14 @@ def me(
             "adult_confirmed": bool(reader.get("adult_confirmed_at")),
             "profile_public": bool(reader.get("profile_public")),
             "author": own_author(reader),
+            # None until the app has asked them
+            "share_reading": None if share is None else bool(share),
+            "family_role": state["role"],
+            "child": bool(state["child"]),
+            # only for a child
+            "controls": state["controls"] if state["child"] else None,
         },
-        "usage": usage_for(reader),
+        "usage": usage_for(reader, e),
     }
 
 
@@ -233,34 +324,21 @@ def progress_doc(p: dict, chapter_count: int) -> dict:
     }
 
 
-def catalog(reader: dict | None, country: str | None = None) -> dict:
-    books = [b for b in _books() if available(b, country)]
+def _catalog_rows(reader: dict | None, books: list[dict], day: int) -> list[tuple[str, str, list[dict]]]:
+    """Every home row in order, as (id, title, its books). Cheap: cards are made only for the
+    page of a row that is asked for."""
     by_slug = {b["slug"]: b for b in books}
-    featured = [b for b in books if b.get("featured")]
-    # Same hero all day, a different one tomorrow.
-    day = int(time.time() // 86_400)
-    hero = featured[day % len(featured)] if featured else (books[0] if books else None)
-    hero_doc = (get_catalog_store().book(hero["slug"]) or hero) if hero else None
-
-    rows: list[dict] = []
-    continue_reading: list[dict] = []
+    rows: list[tuple[str, str, list[dict]]] = []
     if reader is not None:
-        for p in get_progress_store().recent(reader["sub"], CONTINUE_LIMIT):
-            b = by_slug.get(p["book"])
-            if b:
-                continue_reading.append(
-                    {**card(b), "progress": progress_doc(p, b.get("chapter_count", 0))}
-                )
-        mine = [
-            card(by_slug[i["book"]]) for i in reader["my_list"] if i["book"] in by_slug
-        ]
+        mine = [by_slug[i["book"]] for i in reader["my_list"] if i["book"] in by_slug]
         if mine:
-            rows.append({"id": "my-list", "title": "Library", "books": mine})
+            rows.append(("my-list", "Library", mine))
 
     def shelf(row_id: str, title: str, picked: list[dict]) -> None:
         if picked:
-            rows.append({"id": row_id, "title": title, "books": [card(b) for b in _shelf(picked, row_id, day)]})
+            rows.append((row_id, title, _shelf(picked, row_id, day)))
 
+    featured = [b for b in books if b.get("featured")]
     shelf("start-here", "Where to start", featured)
     shelf("narrated", "With audiobooks", [b for b in books if b.get("has_narration")])
 
@@ -283,24 +361,90 @@ def catalog(reader: dict | None, country: str | None = None) -> dict:
         shelf(_row_id("genre", genre), genre, [b for b in pool if genre in b.get("genres", [])])
     language_rows([c for c in languages.LANGUAGES if c not in languages.INDIAN]
                   + sorted(c for c in by_lang if c not in languages.LANGUAGES))
+    return rows
+
+
+def _row_page(row_id: str, title: str, picked: list[dict], offset: int, limit: int) -> dict:
+    end = offset + limit
+    return {
+        "id": row_id,
+        "title": title,
+        "books": [card(b) for b in picked[offset:end]],
+        "total": len(picked),
+        "next_offset": end if end < len(picked) else None,
+    }
+
+
+def _today() -> int:
+    # Same hero and shelf picks all day, different ones tomorrow.
+    return int(time.time() // 86_400)
+
+
+def catalog(
+    reader: dict | None,
+    country: str | None = None,
+    row_offset: int = 0,
+    row_limit: int = CATALOG_ROWS_MAX,
+    book_limit: int = ROW_LIMIT,
+) -> dict:
+    """The home screen, a few rows at a time, each row's first `book_limit` books. The hero and
+    "Continue reading" come with the first page only."""
+    books = [b for b in _books() if available(b, country)]
+    day = _today()
+    specs = _catalog_rows(reader, books, day)
+    end = row_offset + row_limit
+
+    hero_doc = None
+    continue_reading: list[dict] = []
+    if row_offset == 0:
+        featured = [b for b in books if b.get("featured")]
+        hero = featured[day % len(featured)] if featured else (books[0] if books else None)
+        hero_doc = (get_catalog_store().book(hero["slug"]) or hero) if hero else None
+        if reader is not None:
+            by_slug = {b["slug"]: b for b in books}
+            for p in get_progress_store().recent(reader["sub"], CONTINUE_LIMIT):
+                b = by_slug.get(p["book"])
+                if b:
+                    continue_reading.append(
+                        {**card(b), "progress": progress_doc(p, b.get("chapter_count", 0))}
+                    )
 
     return {
         "hero": (
             {**card(hero_doc), "description": hero_doc.get("description", "")} if hero_doc else None
         ),
         "continue_reading": continue_reading,
-        "rows": rows,
+        "rows": [_row_page(i, t, picked, 0, book_limit) for i, t, picked in specs[row_offset:end]],
+        "next_row_offset": end if end < len(specs) else None,
     }
 
 
-def search(q: str, country: str | None = None) -> dict:
+def catalog_row(
+    row_id: str, reader: dict | None, country: str | None, offset: int, limit: int
+) -> dict | None:
+    """More of one home row, for scrolling it sideways. None if there is no such row today."""
+    books = [b for b in _books() if available(b, country)]
+    for i, t, picked in _catalog_rows(reader, books, _today()):
+        if i == row_id:
+            return _row_page(i, t, picked, offset, limit)
+    return None
+
+
+def search(q: str, country: str | None = None, offset: int = 0, limit: int = SEARCH_LIMIT) -> dict:
+    """Books whose title, author, genre, tag or language matches, a page at a time."""
     # Long enough for any title or author.
     q = q.strip()[:100]
     if not q:
-        return {"results": []}
+        return {"results": [], "next_offset": None}
     langs = languages.codes_matching(q)
-    found = get_catalog_store().search(q, SEARCH_LIMIT * 2, langs or None)
-    return {"results": [card(b) for b in found if available(b, country)][:SEARCH_LIMIT]}
+    # Some matches may be hidden in the reader's country: ask the store for spare.
+    want = offset + limit + 1
+    found = get_catalog_store().search(q, want * 2, langs or None)
+    shown = [b for b in found if available(b, country)][:want]
+    return {
+        "results": [card(b) for b in shown[offset : offset + limit]],
+        "next_offset": offset + limit if len(shown) > offset + limit else None,
+    }
 
 
 # --- tags ---
@@ -337,8 +481,24 @@ def book_detail(slug: str, reader: dict | None, b: dict | None = None) -> dict |
     if not b:
         return None
     access = access_for(reader, slug)
-    n_lock = narration_lock(access.tier)
     prog = get_progress_store().get(reader["sub"], slug) if reader else None
+    # Imported here: sharing imports this module.
+    from application.bookd import sharing
+
+    share = sharing.share_state(reader["sub"], reader, slug) if reader else {"shareable": False, "shared_by_me": False, "shared_by": None}
+    tracks = []
+    for t in b.get("tracks", []):
+        # Track n opens when chapter n does. LibriVox track numbers don't always match the
+        # chapters; the rule goes by the index anyway.
+        lock = chapter_lock(access, t["idx"])
+        tracks.append({
+            "idx": t["idx"],
+            "title": t["title"],
+            # Signed per request, so a URL only works for a few hours and only reaches people who can listen.
+            "url": playable_url(t["url"]) if lock is None else None,
+            "duration_sec": t.get("duration_sec"),
+            "locked": lock,
+        })
     return {
         **card(b),
         "description": b.get("description", ""),
@@ -347,21 +507,22 @@ def book_detail(slug: str, reader: dict | None, b: dict | None = None) -> dict |
             for c in b.get("chapters", [])
         ],
         "narration": {
-            "locked": n_lock,
-            # Signed per request, so a URL only works for a few hours and only reaches people who can listen.
-            "tracks": [
-                {
-                    "idx": t["idx"],
-                    "title": t["title"],
-                    "url": playable_url(t["url"]) if n_lock is None else None,
-                    "duration_sec": t.get("duration_sec"),
-                }
-                for t in b.get("tracks", [])
-            ],
+            # Null whenever any track opens: old builds block the whole player on a lock and play
+            # only tracks with a url.
+            "locked": None if not tracks or any(t["locked"] is None for t in tracks) else tracks[0]["locked"],
+            "tracks": tracks,
         },
-        "in_my_list": bool(reader)
-        and any(i["book"] == slug for i in reader["my_list"]),
-        "unlocked": access.unlocked,
+        "in_my_list": access.in_library,
+        "liked": bool(reader) and get_like_store().is_liked(reader["sub"], "book", slug),
+        "likes": get_like_store().count("book", slug),
+        # every chapter opens for them (old builds)
+        "unlocked": access.in_library or access.owner or access.lent or access.shared,
+        "add_cost": access.add_cost,
+        "approval": access.approval,
+        # the shared shelf of a Duo or Family
+        "shareable": share["shareable"],
+        "shared_by_me": share["shared_by_me"],
+        "shared_by": share["shared_by"],
         "progress": progress_doc(prog, b.get("chapter_count", 0)) if prog else None,
         "rating": get_review_store().summary(slug),
         "rights": b.get("rights"),

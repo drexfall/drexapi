@@ -1,7 +1,8 @@
 """A catalog book as an EPUB file, for readers to keep or share.
 
-Only the chapters the reader's plan opens go in; when some are locked, a last page says which plan
-opens the rest. EPUB 3 with an EPUB 2 table of contents too, so older readers find the chapters.
+Only the chapters that open for the reader go in: the first 2, or all of them once the book is in
+their library. When some are left out, a last page says how to read the rest. EPUB 3 with an EPUB 2
+table of contents too, so older readers find the chapters.
 """
 
 import io

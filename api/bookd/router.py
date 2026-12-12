@@ -1,4 +1,5 @@
 import ipaddress
+import logging
 import re
 from urllib.parse import urlsplit
 
@@ -12,25 +13,28 @@ from api.permissions import BOOKD_ADMIN
 from application.accounts import get_accounts_app
 from application.bookd import epub_export, goodreads, queries, reviews, studio
 from application.bookd import plans as plan_rules
+from application.bookd.queries import chapter_lock
 from application.bookd.visibility import available, country_from, geo_allows, tags_of
 from application.bookd.service import (
     Bookd,
+    OrderRefused,
     PaymentRejected,
     PaymentUnavailable,
     PlanRefused,
-    UnlockRefused,
+    QuotaReached,
     billing,
     get_bookd_app,
 )
 from domain.bookd.tiers import (
+    DUO_SEATS,
+    FAMILY_SEATS,
     GUEST_CHAPTERS,
-    LEND_CLAIM_DAYS,
-    LEND_DAYS,
-    LIFETIME_YEARLY_BOOKS,
+    LIFETIME_PAID_MONTHS,
+    PREVIEW_CHAPTERS,
     SUGGESTED_TIER,
     TIERS,
-    chapter_lock,
-    monthly_unlocks,
+    YEARLY_PAID_MONTHS,
+    add_period,
 )
 from infrastructure.config import Settings, get_settings
 from infrastructure.persistence.bookd import get_catalog_store, get_newsletter_store
@@ -38,6 +42,8 @@ from infrastructure.persistence.bookd_ops import get_event_store, get_message_st
 from infrastructure.ratelimit import RateLimited, limiter
 
 PREFIX = "/bookd"
+
+log = logging.getLogger(__name__)
 
 
 class BookdError(Exception):
@@ -148,21 +154,39 @@ def _not_found() -> BookdError:
     return BookdError(404, "not_found", "That book isn't in the catalog.")
 
 
-def count_against_cap(app: Bookd, reader: dict | None, slug: str) -> None:
-    """A Lifetime member opening a book past the free chapters counts it against the year's cap
-    (once a year per book); 403 limit_reached at the cap."""
-    e = plan_rules.effective(reader)
-    if not e or not e.yearly_cap:
-        return
-    try:
-        app.count_book(reader["sub"], slug, e.yearly_cap)
-    except UnlockRefused:
-        raise BookdError(
-            403,
-            "locked",
-            f"You've opened {e.yearly_cap} books this year: Lifetime's fair-use limit. It resets on 1 January.",
-            "limit_reached",
-        )
+def new_client(request: Request) -> bool:
+    """App builds from plans v2 on send X-Bookd-Client: 2 on every request. Older builds send
+    nothing, and some routes treat them more carefully."""
+    return request.headers.get("x-bookd-client") == "2"
+
+
+_MONTHS = (
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+)
+
+
+def _limit_message(tier: str) -> str:
+    """"You've used your 15 books for December. You get more on 1 January." A Duo or Family
+    shares its books, so it says whose they were."""
+    month = int(add_period()[5:7])
+    t = TIERS[tier]  # type: ignore[index]
+    used = f"Your {t.name} has used its {t.adds} books" if t.group else f"You've used your {t.adds} books"
+    return f"{used} for {_MONTHS[month - 1]}. You get more on 1 {_MONTHS[month % 12]}."
+
+
+def _lock_error(lock: str, access: "queries.Access") -> BookdError:
+    """403 locked for a chapter, an EPUB or narration past the free chapters."""
+    if lock == "sign_in":
+        return BookdError(403, "locked", f"Sign in to read past chapter {PREVIEW_CHAPTERS}.", lock)
+    if lock == "limit_reached":
+        # Only plans with a monthly allowance get here.
+        return BookdError(403, "locked", _limit_message(access.tier), lock)
+    if access.approval == "pending":
+        return BookdError(403, "locked", "Waiting for the family's owner to approve this book.", lock)
+    if access.approval == "needed":
+        return BookdError(403, "locked", "Ask the family's owner to add this book.", lock)
+    return BookdError(403, "locked", "Add this book to your library to keep reading.", lock)
 
 
 def open_book(slug: str, request: Request, p: Principal | None) -> dict:
@@ -184,6 +208,9 @@ def _principal(authorization: str | None, settings: Settings) -> Principal:
         return require_principal(authorization, settings)
     except HTTPException as exc:
         if exc.status_code == status.HTTP_401_UNAUTHORIZED:
+            # The app only needs to know it is signed out; why the token was refused goes to the log.
+            if authorization:
+                log.warning("bookd: token refused: %s", exc.detail)
             raise BookdError(401, "unauthorized", "Sign in first.")
         # provisioning refused, e.g. the Auth0 email isn't verified yet
         raise BookdError(exc.status_code, "forbidden", str(exc.detail))
@@ -260,15 +287,18 @@ router = APIRouter(prefix=PREFIX, tags=["bookd"])
 
 @router.get("/plans", response_model=s.Plans)
 def plans():
-    """The plans on sale, in order, with what a visitor without an account gets."""
+    """The plans on sale, in order, with their prices for a month, a year and for life, and the
+    chapters everyone reads free."""
     return {
         "plans": [t.doc() for t in TIERS.values()],
         "offers": plan_rules.offers(),
+        "preview_chapters": PREVIEW_CHAPTERS,
         "guest_chapters": GUEST_CHAPTERS,
         "suggested": SUGGESTED_TIER,
-        "lifetime_yearly_books": LIFETIME_YEARLY_BOOKS,
-        "lend_days": LEND_DAYS,
-        "lend_claim_days": LEND_CLAIM_DAYS,
+        "yearly_paid_months": YEARLY_PAID_MONTHS,
+        "lifetime_paid_months": LIFETIME_PAID_MONTHS,
+        "family_seats": FAMILY_SEATS,
+        "duo_seats": DUO_SEATS,
     }
 
 
@@ -290,15 +320,43 @@ def newsletter(body: s.NewsletterIn, request: Request):
 @router.get("/catalog", response_model=s.Catalog)
 def catalog(
     request: Request,
+    row_offset: int = Query(default=0, ge=0),
+    rows: int = Query(default=queries.CATALOG_ROWS_MAX, ge=0, le=queries.CATALOG_ROWS_MAX),
+    books: int = Query(default=queries.ROW_LIMIT, ge=0, le=queries.ROW_PAGE_MAX),
     p: Principal | None = Depends(maybe_member),
     app: Bookd = Depends(_app),
 ):
-    return queries.catalog(_reader(p, app), request_country(request))
+    """The home screen: `rows` rows from `row_offset`, each with its first `books` books (more
+    from /catalog/rows/{id}). The hero and "Continue reading" come with the first page only."""
+    return queries.catalog(_reader(p, app), request_country(request), row_offset, rows, books)
+
+
+@router.get(
+    "/catalog/rows/{row_id}", response_model=s.CatalogRow, responses={404: {"model": s.ApiError}}
+)
+def catalog_row(
+    row_id: str,
+    request: Request,
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=queries.ROW_PAGE_MAX, ge=1, le=queries.ROW_PAGE_MAX),
+    p: Principal | None = Depends(maybe_member),
+    app: Bookd = Depends(_app),
+):
+    """More books of one home row, as the reader scrolls along it."""
+    row = queries.catalog_row(row_id, _reader(p, app), request_country(request), offset, limit)
+    if row is None:
+        raise BookdError(404, "not_found", "There is no such row.")
+    return row
 
 
 @router.get("/search", response_model=s.SearchResults)
-def search(request: Request, q: str = ""):
-    return queries.search(q, request_country(request))
+def search(
+    request: Request,
+    q: str = "",
+    offset: int = Query(default=0, ge=0, le=500),
+    limit: int = Query(default=queries.SEARCH_LIMIT, ge=1, le=queries.SEARCH_LIMIT),
+):
+    return queries.search(q, request_country(request), offset, limit)
 
 
 @router.get("/tags", response_model=s.Tags)
@@ -353,12 +411,12 @@ def chapter(
         raise BookdError(400, "bad_index", "Chapter numbers start at 0.")
     n = int(idx)
     b = open_book(slug, request, p)
-    reader = _reader(p, app)
-    lock = chapter_lock(queries.access_for(reader, slug), n)
-    if lock:
-        raise BookdError(403, "locked", "This chapter is locked.", lock)
-    if n >= (TIERS["peach"].chapters or 0):
-        count_against_cap(app, reader, slug)
+    # The free chapters open for everyone: no need to look the member up.
+    if n >= PREVIEW_CHAPTERS:
+        access = queries.access_for(_reader(p, app), slug)
+        lock = chapter_lock(access, n)
+        if lock:
+            raise _lock_error(lock, access)
     c = get_catalog_store().chapter(slug, n)
     if not c:
         raise BookdError(404, "not_found", "This book doesn't have that chapter.")
@@ -379,38 +437,64 @@ def chapter(
     }
 
 
-@router.post(
-    "/books/{slug}/unlock",
-    response_model=s.UnlockResult,
-    responses={403: {"model": s.ApiError}},
-)
-def unlock(slug: str, p: Principal = Depends(member), app: Bookd = Depends(_app)):
-    """Spend one of the month's unlocks on a book. No plan sells unlocks now: plans that open
-    every chapter answer unlocked, the others are told to upgrade."""
-    tier = plan_rules.tier_of(app.ensure(p.sub)) or "peach"
-    allowed = monthly_unlocks(tier)
-    if allowed is None:
-        return {"unlocked": True, "unlocks_used": 0, "unlocks_allowed": None}
-    if allowed == 0:
-        raise BookdError(
-            403, "locked", "Your plan only includes the first chapters.", "upgrade"
-        )
-    if not queries.book_exists(slug):
-        raise _not_found()
-    try:
-        used = app.unlock(p.sub, slug)
-    except UnlockRefused as exc:
-        if exc.reason == "upgrade":
-            raise BookdError(
-                403, "locked", "Your plan only includes the first chapters.", "upgrade"
-            )
+def _add_book(
+    slug: str, request: Request, response: Response, p: Principal, app: Bookd, *, free_only: bool
+) -> dict:
+    """Add a book to the member's library, for PUT /me/list/{slug} and POST /books/{slug}/unlock.
+    Returns a ListState. `free_only`: old app builds, whose Save button gives no warning, only get
+    the adds that cost nothing (in the library already, or added earlier this month)."""
+    # Imported here: sharing imports plans and queries.
+    from application.bookd import sharing
+
+    open_book(slug, request, p)
+    reader = app.ensure(p.sub)
+    e = plan_rules.effective(reader)
+    if queries.in_library(reader, slug):
+        return {"in_my_list": True, "usage": queries.usage_for(reader, e)}
+    if free_only and slug not in queries.adds_this_month(reader):
         raise BookdError(
             403,
             "locked",
-            f"You've used your {exc.allowed} books for this month.",
-            "limit_reached",
+            "Adding this book uses one of your books for this month. Update bookd to add it.",
+            "unlock",
         )
-    return {"unlocked": True, "unlocks_used": used, "unlocks_allowed": allowed}
+    if sharing.add_needs_approval(p.sub):
+        rate_limit("add_request", f"sub:{p.sub}", 30, 86_400)
+        try:
+            sharing.request_add(p.sub, slug)
+        except sharing.SharingRefused as exc:
+            code = "not_found" if exc.status == 404 else "refused"
+            raise BookdError(exc.status, code, str(exc), exc.reason)
+        response.status_code = status.HTTP_202_ACCEPTED
+        return {"in_my_list": False, "pending": True}
+    try:
+        app.add_to_list(p.sub, slug, e)
+    except QuotaReached:
+        raise BookdError(403, "locked", _limit_message(e.tier), "limit_reached")
+    return {"in_my_list": True, "usage": queries.usage_for(app.ensure(p.sub), e)}
+
+
+_ADD_ERRORS = {202: {"model": s.ListState}, 403: {"model": s.ApiError}, 404: {"model": s.ApiError}, 429: {"model": s.ApiError}}
+
+
+@router.post("/books/{slug}/unlock", response_model=s.UnlockResult, responses=_ADD_ERRORS)
+def unlock(
+    slug: str,
+    request: Request,
+    response: Response,
+    p: Principal = Depends(member),
+    app: Bookd = Depends(_app),
+):
+    """The same add as PUT /me/list/{slug} from a new build, for any client: old builds reach it only
+    from their Unlock button, whose text says it uses one of the month's books."""
+    out = _add_book(slug, request, response, p, app, free_only=False)
+    usage = out.get("usage") or {}
+    return {
+        **out,
+        "unlocked": out["in_my_list"],
+        "unlocks_used": usage.get("unlocks_used", 0),
+        "unlocks_allowed": usage.get("unlocks_allowed"),
+    }
 
 
 # --- the member ---
@@ -418,7 +502,23 @@ def unlock(slug: str, p: Principal = Depends(member), app: Bookd = Depends(_app)
 
 @router.get("/me", response_model=s.Me)
 def get_me(p: Principal = Depends(member), app: Bookd = Depends(_app)):
-    return _me(p, app.ensure(p.sub))
+    """The app asks for this on sign-in, so a deactivated member who signs in again is reactivated here."""
+    reader = app.ensure(p.sub)
+    if reader.get("deactivated_at"):
+        reader = app.reactivate(p.sub)
+        studio.hide_owner(p.sub, False)
+    return _me(p, reader)
+
+
+@router.post("/me/deactivate", status_code=status.HTTP_204_NO_CONTENT)
+def deactivate_me(p: Principal = Depends(member), app: Bookd = Depends(_app)):
+    """Hides the member's profile, reviews, snippets, comments and published books until they
+    sign in again (GET /me reactivates). Nothing is deleted, and a paid plan runs out as usual.
+    The app signs out after this."""
+    app.ensure(p.sub)
+    app.deactivate(p.sub)
+    studio.hide_owner(p.sub, True)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.delete("/me", status_code=status.HTTP_204_NO_CONTENT)
@@ -432,11 +532,19 @@ def erase_me(p: Principal = Depends(member), app: Bookd = Depends(_app)):
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
-@router.put("/me/list/{slug}", response_model=s.ListState)
-def list_add(slug: str, request: Request, p: Principal = Depends(member), app: Bookd = Depends(_app)):
-    open_book(slug, request, p)
-    app.add_to_list(p.sub, slug)
-    return {"in_my_list": True}
+@router.put("/me/list/{slug}", response_model=s.ListState, responses=_ADD_ERRORS)
+def list_add(
+    slug: str,
+    request: Request,
+    response: Response,
+    p: Principal = Depends(member),
+    app: Bookd = Depends(_app),
+):
+    """Add a book to the library. It uses one of this month's books unless it was added earlier this
+    month: 403 locked / limit_reached when none are left. A family child whose adds need approval
+    gets 202 {pending: true} and the owner is asked. Old app builds (no X-Bookd-Client) only get the
+    adds that cost nothing; the rest answer 403 locked / unlock."""
+    return _add_book(slug, request, response, p, app, free_only=not new_client(request))
 
 
 @router.delete("/me/list/{slug}", response_model=s.ListState)
@@ -444,6 +552,10 @@ def list_remove(slug: str, p: Principal = Depends(member), app: Bookd = Depends(
     if not queries.book_exists(slug):
         raise _not_found()
     app.remove_from_list(p.sub, slug)
+    # A book that leaves the Library leaves the shared shelf too. Imported here: sharing imports queries.
+    from application.bookd import sharing
+
+    sharing.share_book(p.sub, app.ensure(p.sub), slug, False)
     return {"in_my_list": False}
 
 
@@ -451,16 +563,62 @@ def list_remove(slug: str, p: Principal = Depends(member), app: Bookd = Depends(
 def put_progress(
     slug: str,
     body: s.ProgressIn,
+    request: Request,
     p: Principal = Depends(member),
     app: Bookd = Depends(_app),
 ):
+    """Save the member's place. The first place saved in a book, from a new app build's reader
+    (not the sign-in merge, which sends X-Bookd-Merge: 1), may post an "is reading" snippet."""
     count = queries.chapter_count(slug)
     if count is None:
         raise _not_found()
     if body.chapter_idx >= count:
         raise BookdError(400, "bad_index", "This book doesn't have that chapter.")
-    app.save_progress(p.sub, slug, body.chapter_idx, body.paragraph)
+    first = app.save_progress(p.sub, slug, body.chapter_idx, body.paragraph)
+    if first and new_client(request) and request.headers.get("x-bookd-merge") != "1":
+        # Social applies the member's rules (the switch, age, the daily cap). A status is never
+        # worth failing the save for.
+        try:
+            from application.bookd import social
+
+            social.reading_started(p.sub, app.ensure(p.sub), slug)
+        except Exception:
+            log.exception("bookd: reading status for %s failed", slug)
     return {"ok": True}
+
+
+@router.put("/me/privacy", response_model=s.Me, responses={400: {"model": s.ApiError}})
+def put_privacy(body: s.PrivacyIn, p: Principal = Depends(member), app: Bookd = Depends(_app)):
+    """shareReading: whether "is reading" snippets go out to the member's followers."""
+    rate_limit("privacy", f"sub:{p.sub}", 30, 3600)
+    app.ensure(p.sub)
+    return _me(p, app.set_share_reading(p.sub, body.share_reading))
+
+
+@router.post(
+    "/me/age",
+    response_model=s.Me,
+    responses={400: {"model": s.ApiError}, 403: {"model": s.ApiError}, 429: {"model": s.ApiError}},
+)
+def confirm_age(body: s.AgeIn, p: Principal = Depends(member), app: Bookd = Depends(_app)):
+    """Confirm 18 or over from a birth date, once: posting and commenting need it. 403 under_18
+    otherwise, and 403 child for a family child. Only the confirmation is stored, never the date."""
+    from application.bookd import sharing, social
+
+    rate_limit("age", f"sub:{p.sub}", 10, 3600)
+    reader = app.ensure(p.sub)
+    if sharing.member_state(p.sub)["child"]:
+        raise BookdError(403, "forbidden", "Child accounts can't confirm their age.", "child")
+    if not reader.get("adult_confirmed_at"):
+        try:
+            adult = social.is_adult(body.birth_date)
+        except social.SocialInvalid as exc:
+            raise BookdError(400, "invalid_body", str(exc))
+        if not adult:
+            raise BookdError(403, "forbidden", "Posting and commenting are for people 18 and over.", "under_18")
+        app.confirm_adult(p.sub)
+        reader = app.ensure(p.sub)
+    return _me(p, reader)
 
 
 # --- reviews ---
@@ -719,16 +877,19 @@ def _payments_down() -> BookdError:
 def change_plan(
     body: s.SubscriptionIn, p: Principal = Depends(member), app: Bookd = Depends(_app)
 ):
-    """Change plan. A free plan applies at once (checkout null). A paid one, for a term (monthly,
-    annual, or lifetime with Gold), answers with a Razorpay order for the app's checkout modal; the
-    plan starts at /me/subscription/verify. Buying the plan you're on adds to what's left of it."""
+    """Change plan. Casual applies at once (checkout null). A paid one, for a month, a year or for
+    life, answers with a Razorpay order for the app's checkout modal; the plan starts at
+    /me/subscription/verify. Buying the plan you're on adds to what's left of it."""
+    if body.v != 2:
+        # A web tab still on the old bundle: its plan ids mean other plans now.
+        raise BookdError(409, "plan_refused", "bookd has new plans. Reload the page to see them.", "reload")
     app.ensure(p.sub)
     try:
         reader, checkout = billing.change_tier(app, p.sub, body.tier, body.term)
     except PaymentUnavailable:
         raise _payments_down()
     except PlanRefused as exc:
-        raise BookdError(409, "plan_refused", str(exc))
+        raise BookdError(409, "plan_refused", str(exc), exc.reason)
     except ValueError as exc:
         raise BookdError(400, "invalid_body", str(exc))
     return {**_me(p, reader), "checkout": checkout}
@@ -753,6 +914,8 @@ def verify_payment(
         )
     except PaymentRejected as exc:
         raise BookdError(400, "payment_rejected", str(exc))
+    except OrderRefused as exc:
+        raise BookdError(409, "refused", str(exc), exc.reason)
     except PaymentUnavailable:
         raise _payments_down()
     return _me(p, reader)

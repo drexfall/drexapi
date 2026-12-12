@@ -1,11 +1,15 @@
-"""Public profiles, author mode, follows, blocks, snippets, comments and reports.
+"""Snippets and the Feed, reactions, follows, blocks, comments, reports, profiles and author mode.
 
+- Any member who has confirmed they're 18 or over can post a snippet of up to 512 characters. A
+  family child posts only when the family's owner switched posting on. bookd also writes two kinds
+  for members: "is reading" (they chose to share it, see reading_started) and "published a new
+  book" (studio.approve).
+- Anyone can follow anyone they can see. The Feed shows the people you follow and you, or everyone.
+- A like and a dislike are one reaction per member and snippet. Both counts are public.
+- can_see decides whose content and name show to whom: blocks hide both ways, deactivated and
+  suspended members are hidden, and only a child's own family sees a child.
 - A reader profile (Library, reading now, reviews, year in review) is private until the member
-  makes it public; that, like author mode, needs a confirmed 18+.
-- Author mode is a creator section on the same profile: pen name, bio, links, followers and
-  snippets. Only authors can be followed. The follower count is public, the list only to the author.
-- Snippets are short text updates. Any signed-in member may comment unless the author turned
-  comments off for that snippet, blocked them, or an admin paused comments everywhere.
+  makes it public; that, like author mode, needs a confirmed 18+ and isn't open to children.
 - There are no direct messages.
 
 Members are told apart by username in the API; their Auth0 `sub` never leaves drexapi.
@@ -18,33 +22,49 @@ from uuid import NAMESPACE_URL, uuid5
 from application.accounts import get_accounts_app
 from application.bookd import queries, reviews
 from infrastructure.persistence import accounts as accounts_store
-from infrastructure.persistence.bookd import get_progress_store, get_reader_store, get_review_store
+from infrastructure.persistence.bookd import get_catalog_store, get_progress_store, get_reader_store, get_review_store
 from infrastructure.persistence.bookd_social import (
+	get_add_request_store,
 	get_block_store,
 	get_comment_store,
+	get_family_store,
 	get_flag_store,
 	get_follow_store,
+	get_lend_store,
+	get_like_store,
 	get_report_store,
+	get_shared_book_store,
 	get_snippet_store,
+	get_suspension_store,
 )
 
 PEN_NAME_MAX = 60
 BIO_MAX = 500
 LINKS_MAX = 5
 LINK_MAX = 200
-SNIPPET_MAX = 1000
+SNIPPET_MAX = 512
 WORKING_TITLE_MAX = 120
-COMMENT_MAX = 1000
+COMMENT_MAX = 512
 REPORT_NOTE_MAX = 1000
 REPORT_REASONS = ("spam", "harassment", "sexual", "hate", "violence", "self_harm", "impersonation", "other")
 REPORT_KINDS = ("snippet", "comment", "profile")
 ADULT_AGE = 18
+STATUS_KINDS = ("reading", "published")
+REACTIONS = ("like", "dislike")
+FEED_SCOPES = ("following", "everyone")
+# "is reading" statuses a member gets in a UTC day, at most
+READING_PER_DAY = 3
 
 _LINK = re.compile(r"^https?://[^\s<>\"']+$")
 
 
 def _now() -> str:
 	return datetime.now(timezone.utc).isoformat()
+
+
+def _today() -> str:
+	"""Midnight UTC today, as a timestamp to compare stored ones with."""
+	return datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
 
 
 class SocialInvalid(ValueError):
@@ -87,6 +107,15 @@ def sub_for_username(username: str) -> str | None:
 	return doc["sub"] if doc else None
 
 
+def member_reader(username: str) -> tuple[str, dict]:
+	"""(sub, reader doc) of a member who hasn't deactivated; raises SocialNotFound."""
+	sub = sub_for_username(username)
+	reader = get_reader_store().get_by_sub(sub) if sub else None
+	if not sub or not reader or reader.get("deactivated_at"):
+		raise SocialNotFound("No member goes by that name.")
+	return sub, reader
+
+
 def is_adult(birth_date: date, today: date | None = None) -> bool:
 	today = today or date.today()
 	if birth_date > today or birth_date.year < today.year - 130:
@@ -95,10 +124,115 @@ def is_adult(birth_date: date, today: date | None = None) -> bool:
 	return years >= ADULT_AGE
 
 
+def is_suspended(sub: str) -> bool:
+	return get_suspension_store().is_suspended(sub)
+
+
+# --- children ---
+# Child accounts never get the feed: no reading it, posting, commenting, reacting or following. The
+# owner's one switch, approve_adds, lives on the child's membership doc (FamilyStore). sharing.py
+# changes it; social only reads it, so this module never imports sharing.
+
+CHILD_DEFAULTS = {"feed": False, "post": False, "approve_adds": True}
+
+
+def controls_of(m: dict | None) -> dict | None:
+	"""A membership's child switches {feed, post, approve_adds}; None unless it's a child's in a
+	family. feed and post are always off (children have no feed); they stay in the shape for the
+	app. approve_adds never set reads as on."""
+	if not m or not m.get("family") or not m.get("child"):
+		return None
+	c = m.get("controls") or {}
+	return {"feed": False, "post": False, "approve_adds": bool(c.get("approve_adds", True))}
+
+
+def child_controls(sub: str) -> dict | None:
+	return controls_of(get_family_store().membership(sub))
+
+
+def is_child(sub: str) -> bool:
+	return child_controls(sub) is not None
+
+
+def _check_feed(sub: str) -> None:
+	"""Child accounts have no feed: no reading it, reacting or following."""
+	if child_controls(sub) is not None:
+		raise SocialForbidden("parent_off", "The feed isn't part of child accounts.")
+
+
+# --- who sees whom ---
+
+
+class _Sight:
+	"""Whose content and name one viewer may see, worked out once per request: the people they
+	blocked or were blocked by, their family, and for each author looked at, whether that author is
+	deactivated, suspended or a child outside the viewer's family."""
+
+	def __init__(self, viewer: str | None):
+		self.viewer = viewer
+		m = get_family_store().membership(viewer) if viewer else None
+		# the owner's sub of the family the viewer is in; an owner's own sub
+		self.family = ((m or {}).get("family") or viewer) if viewer else None
+		self.blocked = get_block_store().either(viewer) if viewer else set()
+		self._ok: dict[str, bool] = {}
+
+	def load(self, subs) -> None:
+		"""Look up a batch of authors in three queries."""
+		want = list({s for s in subs if s not in self._ok})
+		if not want:
+			return
+		readers = get_reader_store().get_many_by_sub(want)
+		members = get_family_store().memberships(want)
+		suspended = get_suspension_store().among(want)
+		for s in want:
+			self._ok[s] = self._judge(s, readers.get(s), members.get(s), s in suspended)
+
+	def _judge(self, sub: str, reader: dict | None, m: dict | None, suspended: bool) -> bool:
+		if sub == self.viewer:
+			return True
+		if not reader or reader.get("deactivated_at") or suspended or sub in self.blocked:
+			return False
+		# A child's snippets and comments (from before they became one) show to nobody.
+		return controls_of(m) is None
+
+	def sees(self, sub: str) -> bool:
+		if sub not in self._ok:
+			self.load([sub])
+		return self._ok[sub]
+
+	def hidden(self) -> list[str]:
+		"""Authors this viewer can't see, for a $nin: children, everyone blocked either way, and
+		suspended members. Deactivated members' docs are hidden already."""
+		out = set(self.blocked) | set(get_suspension_store().subs())
+		out |= {child for child, _fam in get_family_store().children()}
+		out.discard(self.viewer)
+		return sorted(out)
+
+
+def can_see(viewer: str | None, author: str) -> bool:
+	"""Whether `author`'s snippets, comments and name may show to `viewer` (None: signed out).
+	False when either blocked the other, when the author is deactivated or suspended, and for a
+	child."""
+	return _Sight(viewer).sees(author)
+
+
+def can_post(sub: str, reader: dict) -> None:
+	"""Raises SocialForbidden unless the member may post and comment. Reasons: suspended
+	(suspended or deactivated), parent_off (a child: children have no feed), age_unconfirmed
+	(not a child and no confirmed 18+; the app asks for a birth date, then POST /me/age)."""
+	if reader.get("deactivated_at") or is_suspended(sub):
+		raise SocialForbidden("suspended", "You can't post or comment right now.")
+	if child_controls(sub) is not None:
+		raise SocialForbidden("parent_off", "Child accounts can't post or comment.")
+	if not reader.get("adult_confirmed_at"):
+		raise SocialForbidden("age_unconfirmed", "Confirm you're 18 or over to post.")
+
+
 # --- input ---
 
 
 def clean(text: str, limit: int, what: str, required: bool = True) -> str:
+	"""Cleaned text, measured in code points (Python's len), the way the app's counter counts."""
 	out = reviews.clean_text(text or "")
 	if required and not out:
 		raise SocialInvalid(f"Write something in the {what}.")
@@ -131,22 +265,14 @@ def author_fields(pen_name: str, bio: str, links: list[str], fallback_name: str)
 
 
 def _author_on(reader: dict | None) -> bool:
-	return bool(reader and (reader.get("author") or {}).get("enabled"))
-
-
-def author_reader(username: str) -> tuple[str, dict]:
-	"""(sub, reader doc) of an author with author mode on; raises SocialNotFound."""
-	sub = sub_for_username(username)
-	reader = get_reader_store().get_by_sub(sub) if sub else None
-	if not sub or not _author_on(reader):
-		raise SocialNotFound("No author goes by that name.")
-	return sub, reader  # type: ignore[return-value]
+	return bool(reader and not reader.get("deactivated_at") and (reader.get("author") or {}).get("enabled"))
 
 
 def _author_card(sub: str, reader: dict | None) -> dict:
-	author = (reader or {}).get("author") or {}
+	"""A name card; the pen name only for members with author mode on."""
 	p = person(sub)
-	return {**p, "pen_name": author.get("pen_name") or p["name"]}
+	pen = (((reader or {}).get("author") or {}).get("pen_name") or p["name"]) if _author_on(reader) else None
+	return {**p, "pen_name": pen}
 
 
 def author_section(sub: str, reader: dict, viewer: str | None) -> dict:
@@ -161,8 +287,23 @@ def author_section(sub: str, reader: dict, viewer: str | None) -> dict:
 		"followers": follows.count_followers(sub),
 		"snippets": get_snippet_store().count_by_author(sub),
 		"following": bool(viewer) and viewer != sub and follows.is_following(viewer, sub),
-		# the author blocked the viewer: no following or commenting
+		# the author blocked the viewer
 		"blocked": bool(viewer) and viewer != sub and get_block_store().is_blocked(sub, viewer),
+	}
+
+
+def member_social(sub: str, viewer: str | None) -> dict:
+	"""Follow counts and the viewer's ties to a member, for profiles and the follow routes."""
+	follows, blocks = get_follow_store(), get_block_store()
+	other = bool(viewer) and viewer != sub
+	return {
+		"followers": follows.count_followers(sub),
+		"following": follows.count_following(sub),
+		"snippets": get_snippet_store().count_by_author(sub),
+		"is_following": other and follows.is_following(viewer, sub),  # type: ignore[arg-type]
+		"blocked": other and blocks.is_blocked(viewer, sub),  # type: ignore[arg-type]
+		"blocked_you": other and blocks.is_blocked(sub, viewer),  # type: ignore[arg-type]
+		"child": is_child(sub),
 	}
 
 
@@ -202,16 +343,21 @@ def reader_section(sub: str, reader: dict) -> dict:
 
 
 def profile(username: str, viewer: str | None) -> dict:
-	"""A member's public page. Raises SocialNotFound unless it is public, they are an author, or
-	the viewer is them."""
+	"""A member's page, for viewers who can see them, once they've posted, made their profile
+	public or turned on author mode (or it's the viewer's own). `reader` needs a public profile,
+	`author` needs author mode. Raises SocialNotFound otherwise."""
 	sub = sub_for_username(username)
 	reader = get_reader_store().get_by_sub(sub) if sub else None
 	if not sub or not reader:
 		raise SocialNotFound("There's no profile here.")
 	me = viewer == sub
-	public = bool(reader.get("profile_public"))
+	if not me and not can_see(viewer, sub):
+		raise SocialNotFound("There's no profile here.")
+	# Deactivated members are hidden until they sign in again.
+	public = bool(reader.get("profile_public")) and not reader.get("deactivated_at")
 	author_on = _author_on(reader)
-	if not (public or author_on or me):
+	social = member_social(sub, viewer)
+	if not (me or public or author_on or social["snippets"]):
 		raise SocialNotFound("There's no profile here.")
 	return {
 		"person": person(sub),
@@ -220,6 +366,7 @@ def profile(username: str, viewer: str | None) -> dict:
 		"profile_public": public,
 		"reader": reader_section(sub, reader) if public or me else None,
 		"author": author_section(sub, reader, viewer) if author_on or (me and reader.get("author")) else None,
+		"social": social,
 	}
 
 
@@ -227,7 +374,7 @@ def profile_sub(username: str, viewer: str | None) -> tuple[str, dict]:
 	"""(sub, reader) for a profile whose reader section the viewer may see."""
 	sub = sub_for_username(username)
 	reader = get_reader_store().get_by_sub(sub) if sub else None
-	if not sub or not reader or not (reader.get("profile_public") or viewer == sub):
+	if not sub or not reader or not ((reader.get("profile_public") and not reader.get("deactivated_at")) or viewer == sub):
 		raise SocialNotFound("There's no profile here.")
 	return sub, reader
 
@@ -236,23 +383,32 @@ def profile_sub(username: str, viewer: str | None) -> tuple[str, dict]:
 
 
 def follow(viewer: str, username: str) -> dict:
-	sub, reader = author_reader(username)
+	"""Follow any member who isn't the viewer, isn't deactivated, and can see and be seen by them.
+	Children follow nobody, and nobody can follow a child."""
+	sub, _ = member_reader(username)
 	if sub == viewer:
 		raise SocialInvalid("You can't follow yourself.")
-	if get_block_store().is_blocked(sub, viewer):
-		raise SocialForbidden("blocked", "You can't follow this author.")
+	_check_feed(viewer)
+	if is_suspended(viewer):
+		raise SocialForbidden("suspended", "You can't follow anyone right now.")
+	if get_block_store().between(viewer, sub):
+		raise SocialForbidden("blocked", "You can't follow this member.")
+	if not can_see(viewer, sub):
+		raise SocialNotFound("No member goes by that name.")
+	if not can_see(sub, viewer):
+		raise SocialForbidden("family_only", "You can follow people in your family.")
 	get_follow_store().follow(viewer, sub)
-	return author_section(sub, reader, viewer)
+	return member_social(sub, viewer)
 
 
 def unfollow(viewer: str, username: str) -> dict:
 	sub = sub_for_username(username)
-	if sub:
-		get_follow_store().unfollow(viewer, sub)
-	reader = get_reader_store().get_by_sub(sub) if sub else None
-	if not sub or not reader or not reader.get("author"):
-		raise SocialNotFound("No author goes by that name.")
-	return author_section(sub, reader, viewer)
+	if not sub:
+		raise SocialNotFound("No member goes by that name.")
+	get_follow_store().unfollow(viewer, sub)
+	if not can_see(viewer, sub):
+		raise SocialNotFound("No member goes by that name.")
+	return member_social(sub, viewer)
 
 
 def _people(rows: list[dict], key: str) -> list[dict]:
@@ -261,23 +417,27 @@ def _people(rows: list[dict], key: str) -> list[dict]:
 
 
 def following(viewer: str, offset: int, limit: int) -> dict:
+	"""Who the viewer follows, newest first, leaving out anyone they can't see now."""
 	follows = get_follow_store()
 	rows = follows.following(viewer, offset, limit + 1)
-	readers = get_reader_store().get_many_by_sub([r["author"] for r in rows])
-	shown = [r for r in rows[:limit] if _author_on(readers.get(r["author"]))]
+	sight = _Sight(viewer)
+	sight.load(r["author"] for r in rows)
 	return {
 		"total": follows.count_following(viewer),
-		"people": _people(shown, "author"),
+		"people": _people([r for r in rows[:limit] if sight.sees(r["author"])], "author"),
 		"next_offset": offset + limit if len(rows) > limit else None,
 	}
 
 
-def followers(author: str, offset: int, limit: int) -> dict:
+def followers(sub: str, offset: int, limit: int) -> dict:
+	"""Who follows the member, newest first, leaving out anyone they can't see now."""
 	follows = get_follow_store()
-	rows = follows.followers(author, offset, limit + 1)
+	rows = follows.followers(sub, offset, limit + 1)
+	sight = _Sight(sub)
+	sight.load(r["follower"] for r in rows)
 	return {
-		"total": follows.count_followers(author),
-		"people": [{**person(r["follower"]), "pen_name": None, "since": r["at"]} for r in rows[:limit]],
+		"total": follows.count_followers(sub),
+		"people": _people([r for r in rows[:limit] if sight.sees(r["follower"])], "follower"),
 		"next_offset": offset + limit if len(rows) > limit else None,
 	}
 
@@ -289,8 +449,10 @@ def block(viewer: str, username: str) -> None:
 	if sub == viewer:
 		raise SocialInvalid("You can't block yourself.")
 	get_block_store().block(viewer, sub)
-	# A block also ends their follow of you.
-	get_follow_store().unfollow(sub, viewer)
+	# A block ends any follow between you, both ways.
+	follows = get_follow_store()
+	follows.unfollow(sub, viewer)
+	follows.unfollow(viewer, sub)
 
 
 def unblock(viewer: str, username: str) -> None:
@@ -311,106 +473,264 @@ def blocked(viewer: str, offset: int, limit: int) -> dict:
 # --- snippets ---
 
 
-def _snippet_doc(d: dict, viewer: str | None, authors: dict[str, dict]) -> dict:
-	book = queries.card_of(d["book"]) if d.get("book") else None
+def _book_on(slug: str) -> bool:
+	"""In the catalog and switched on, read fresh rather than from the card cache."""
+	b = get_catalog_store().book(slug)
+	return bool(b and not b.get("disabled"))
+
+
+def _live_card(slug: str | None) -> dict | None:
+	"""A snippet's book card, while the book is in the catalog and switched on."""
+	b = queries._books_by_slug().get(slug) if slug else None
+	return queries.card(b) if b and not b.get("disabled") else None
+
+
+def _snippet_doc(d: dict, viewer: str | None, author: dict, reaction: str | None) -> dict:
 	return {
 		"id": d["id"],
-		"text": d["text"],
+		"kind": d.get("kind") or "post",
+		"text": d.get("text") or "",
 		"working_title": d.get("working_title") or None,
-		"book": book,
+		"book": _live_card(d.get("book")),
 		"comments_open": bool(d.get("comments_open", True)),
 		"comment_count": max(0, int(d.get("comment_count", 0))),
+		"like_count": max(0, int(d.get("like_count", 0))),
+		"dislike_count": max(0, int(d.get("dislike_count", 0))),
+		"reaction": reaction,
+		# older builds read this
+		"liked": reaction == "like",
 		"created_at": d["created_at"],
 		"edited_at": d.get("edited_at"),
-		"author": authors.get(d["author"]) or _author_card(d["author"], None),
+		"author": author,
 		"mine": viewer == d["author"],
 	}
 
 
-def _authors_of(rows: list[dict]) -> dict[str, dict]:
+def _snippet_docs(rows: list[dict], viewer: str | None) -> list[dict]:
+	"""Response docs for a page: the authors' readers and the viewer's reactions in one query each."""
 	subs = list({d["author"] for d in rows})
 	readers = get_reader_store().get_many_by_sub(subs)
-	return {s: _author_card(s, readers.get(s)) for s in subs}
+	authors = {s: _author_card(s, readers.get(s)) for s in subs}
+	mine = get_like_store().reactions(viewer, "snippet", [d["id"] for d in rows]) if viewer else {}
+	return [_snippet_doc(d, viewer, authors[d["author"]], mine.get(d["id"])) for d in rows]
 
 
-def _visible_snippet(sid: str, viewer: str | None) -> dict:
+def _visible_snippet(sid: str, viewer: str | None, sight: _Sight | None = None) -> dict:
 	d = get_snippet_store().get(sid)
-	if not d or d.get("removed"):
-		raise SocialNotFound("That snippet isn't here.")
-	if d["author"] != viewer and not _author_on(get_reader_store().get_by_sub(d["author"])):
+	if not d or d.get("removed") or d.get("hidden") or not (sight or _Sight(viewer)).sees(d["author"]):
 		raise SocialNotFound("That snippet isn't here.")
 	return d
 
 
 def create_snippet(author: str, reader: dict, text: str, working_title: str, book: str | None, comments_open: bool) -> dict:
-	if not _author_on(reader):
-		raise SocialForbidden("author_mode_off", "Turn on author mode to post snippets.")
+	can_post(author, reader)
 	text = clean(text, SNIPPET_MAX, "snippet")
 	title = clean(working_title, WORKING_TITLE_MAX, "working title", required=False)
-	if book and not queries.book_exists(book):
+	if book and not _book_on(book):
 		raise SocialInvalid("That book isn't in the catalog.")
 	d = get_snippet_store().add({
-		"author": author, "text": text, "working_title": title, "book": book or None,
+		"author": author, "kind": "post", "text": text, "working_title": title, "book": book or None,
 		"comments_open": comments_open,
 	})
-	return _snippet_doc(d, author, _authors_of([d]))
+	return _snippet_docs([d], author)[0]
 
 
-def update_snippet(author: str, sid: str, text: str | None, working_title: str | None, comments_open: bool | None) -> dict:
+def update_snippet(
+	author: str, reader: dict, sid: str, text: str | None, working_title: str | None, comments_open: bool | None,
+) -> dict:
+	"""Edit a post. Text that comes back unchanged passes, so a post from before the 512 limit can
+	still have its comments switched. Statuses can't be edited."""
 	store = get_snippet_store()
 	d = store.get(sid)
 	if not d or d["author"] != author or d.get("removed"):
 		raise SocialNotFound("That snippet isn't here.")
+	if (d.get("kind") or "post") != "post":
+		raise SocialInvalid("Reading and publishing updates can't be edited.")
 	fields: dict = {}
-	if text is not None:
+	if text is not None and reviews.clean_text(text) != d["text"]:
 		fields["text"] = clean(text, SNIPPET_MAX, "snippet")
-	if working_title is not None:
+	if working_title is not None and reviews.clean_text(working_title) != (d.get("working_title") or ""):
 		fields["working_title"] = clean(working_title, WORKING_TITLE_MAX, "working title", required=False)
+	if fields:
+		can_post(author, reader)
+		fields["edited_at"] = _now()
 	if comments_open is not None:
 		fields["comments_open"] = comments_open
-	if "text" in fields or "working_title" in fields:
-		fields["edited_at"] = _now()
 	if fields:
 		d = store.update(sid, fields) or d
-	return _snippet_doc(d, author, _authors_of([d]))
+	return _snippet_docs([d], author)[0]
 
 
 def delete_snippet(author: str, sid: str) -> None:
+	"""A post goes for good. A status stays as a removed doc, so it can't post again."""
 	store = get_snippet_store()
 	d = store.get(sid)
 	if not d or d["author"] != author:
 		raise SocialNotFound("That snippet isn't here.")
 	get_comment_store().delete_for_snippets([sid])
-	store.delete(sid)
+	get_like_store().delete_target("snippet", sid)
+	if (d.get("kind") or "post") == "post":
+		store.delete(sid)
+	else:
+		store.update(sid, {"removed": True, "comment_count": 0, "like_count": 0, "dislike_count": 0})
 
 
 def snippet(sid: str, viewer: str | None) -> dict:
 	d = _visible_snippet(sid, viewer)
-	return _snippet_doc(d, viewer, _authors_of([d]))
+	return _snippet_docs([d], viewer)[0]
 
 
-def author_snippets(username: str, viewer: str | None, offset: int, limit: int) -> dict:
-	sub, _ = author_reader(username)
+def member_snippets(username: str, viewer: str | None, offset: int, limit: int) -> dict:
+	"""A member's snippets, newest first, for viewers who can see them."""
+	sub, _ = member_reader(username)
+	if not can_see(viewer, sub):
+		raise SocialNotFound("No member goes by that name.")
 	rows = get_snippet_store().by_author(sub, offset, limit + 1)
-	authors = _authors_of(rows[:1])
 	return {
-		"snippets": [_snippet_doc(d, viewer, authors) for d in rows[:limit]],
+		"snippets": _snippet_docs(rows[:limit], viewer),
 		"next_offset": offset + limit if len(rows) > limit else None,
 	}
 
 
-def feed(viewer: str, before: str | None, limit: int) -> dict:
-	"""Snippets from the authors the viewer follows, newest first. Page with `before` (the last
-	snippet's created_at)."""
-	subs = [r["author"] for r in get_follow_store().following(viewer)]
-	readers = get_reader_store().get_many_by_sub(subs)
-	live = [s for s in subs if _author_on(readers.get(s))]
-	rows = get_snippet_store().feed(live, before, limit + 1)
-	authors = {s: _author_card(s, readers.get(s)) for s in {d["author"] for d in rows}}
+# --- statuses ---
+
+
+def status_id(kind: str, sub: str, slug: str) -> str:
+	"""One id per status: a member reads a book once, a book is published once."""
+	return f"reading:{member_id(sub)}:{slug}" if kind == "reading" else f"published:{slug}"
+
+
+def post_status(kind: str, sub: str, book: str) -> bool:
+	"""Write a status snippet for `sub` about `book` unless it exists (deleted ones too, so a
+	deleted status stays gone). Its text is empty: the app writes the sentence. Statuses skip the
+	post rate limit. True when it posted."""
+	if kind not in STATUS_KINDS:
+		raise ValueError(f"not a status kind: {kind}")
+	doc = get_snippet_store().add_once({
+		"id": status_id(kind, sub, book), "author": sub, "kind": kind, "text": "", "working_title": "",
+		"book": book, "comments_open": True,
+	})
+	return doc is not None
+
+
+def reading_started(sub: str, reader: dict, slug: str) -> None:
+	"""Post "is reading" when a member saves their first place in a book. The caller (PUT
+	/me/progress) decides the request counts; this applies the member's own rules: they chose to
+	share it, they're a confirmed adult and not a child, they aren't suspended or deactivated, the
+	book is a switched-on catalog book, and they haven't had READING_PER_DAY statuses today."""
+	if reader.get("share_reading") is not True:
+		return
+	if reader.get("deactivated_at") or not reader.get("adult_confirmed_at"):
+		return
+	if is_child(sub) or is_suspended(sub):
+		return
+	if slug.startswith("local-") or not _book_on(slug):
+		return
+	store = get_snippet_store()
+	if store.get(status_id("reading", sub, slug)) is not None:
+		return
+	if store.count_since(sub, "reading", _today()) >= READING_PER_DAY:
+		return
+	post_status("reading", sub, slug)
+
+
+# --- the feed ---
+
+
+def feed(viewer: str | None, scope: str | None, before: str | None, limit: int) -> dict:
+	"""Snippets newest first. following: the people the viewer follows, and the viewer; everyone:
+	every snippet they can see. Without a scope it's following when they follow someone. Signed out
+	it's always everyone. Page with `before` (the last snippet's created_at)."""
+	if scope is not None and scope not in FEED_SCOPES:
+		raise SocialInvalid("Pick following or everyone.")
+	follows = get_follow_store()
+	if viewer is None:
+		scope = "everyone"
+	else:
+		_check_feed(viewer)
+		if scope is None:
+			scope = "following" if follows.count_following(viewer) else "everyone"
+	sight = _Sight(viewer)
+	store = get_snippet_store()
+	if scope == "following":
+		subs = [viewer, *(r["author"] for r in follows.following(viewer))]  # type: ignore[arg-type]
+		sight.load(subs)
+		rows = store.feed([s for s in subs if sight.sees(s)], before, limit + 1)
+	else:
+		rows = store.timeline(sight.hidden(), before, limit + 1)
 	shown = rows[:limit]
 	return {
-		"snippets": [_snippet_doc(d, viewer, authors) for d in shown],
+		"snippets": _snippet_docs(shown, viewer),
 		"next_before": shown[-1]["created_at"] if len(rows) > limit and shown else None,
+		"scope": scope,
+	}
+
+
+# --- reactions ---
+
+
+def like_book(sub: str, slug: str, on: bool) -> dict:
+	"""Like or unlike a book (the caller checks it's there). Returns the new state and count."""
+	likes = get_like_store()
+	if on:
+		likes.like(sub, "book", slug)
+	else:
+		likes.unlike(sub, "book", slug)
+	return {"liked": on, "likes": likes.count("book", slug)}
+
+
+def _recount(sid: str) -> dict:
+	likes = get_like_store()
+	n, m = likes.count("snippet", sid), likes.count_dislikes("snippet", sid)
+	get_snippet_store().set_counts(sid, n, m)
+	return {"like_count": n, "dislike_count": m}
+
+
+def set_reaction(viewer: str, sid: str, value: str | None) -> dict:
+	"""Like, dislike, or (None) take back the viewer's reaction to a snippet they can see. Both
+	counts are recounted and written whole after each change. Raises SocialNotFound."""
+	if value is not None and value not in REACTIONS:
+		raise SocialInvalid("Pick like or dislike.")
+	_check_feed(viewer)
+	_visible_snippet(sid, viewer)
+	get_like_store().react(viewer, "snippet", sid, value)
+	return {"reaction": value, **_recount(sid)}
+
+
+def like_snippet(viewer: str, sid: str, on: bool) -> dict:
+	"""PUT / DELETE /snippets/{sid}/like, kept for older builds: like, or take back a like (a
+	dislike stays)."""
+	if on:
+		state = set_reaction(viewer, sid, "like")
+	else:
+		current = get_like_store().reaction(viewer, "snippet", sid)
+		state = set_reaction(viewer, sid, None if current == "like" else current)
+	return {"liked": state["reaction"] == "like", "likes": state["like_count"]}
+
+
+def liked_books(sub: str, offset: int, limit: int) -> dict:
+	"""The member's liked books, newest like first; books taken out of the catalog are left out."""
+	rows = get_like_store().by_sub(sub, "book", offset, limit + 1)
+	by_slug = queries._books_by_slug()
+	books = [
+		{**queries.card(b), "liked_at": r["at"]}
+		for r in rows[:limit]
+		if (b := by_slug.get(r["target"])) and not b.get("disabled")
+	]
+	return {"books": books, "next_offset": offset + limit if len(rows) > limit else None}
+
+
+def liked_snippets(sub: str, offset: int, limit: int) -> dict:
+	"""The member's liked snippets, newest like first. Removed or hidden ones, and those by people
+	they can't see now, are left out."""
+	rows = get_like_store().by_sub(sub, "snippet", offset, limit + 1)
+	found = get_snippet_store().get_many([r["target"] for r in rows[:limit]])
+	docs = [d for r in rows[:limit] if (d := found.get(r["target"])) and not d.get("removed") and not d.get("hidden")]
+	sight = _Sight(sub)
+	sight.load(d["author"] for d in docs)
+	return {
+		"snippets": _snippet_docs([d for d in docs if sight.sees(d["author"])], sub),
+		"next_offset": offset + limit if len(rows) > limit else None,
 	}
 
 
@@ -438,8 +758,10 @@ def _comment_doc(c: dict, viewer: str | None, snippet_author: str) -> dict:
 
 
 def comments(sid: str, viewer: str | None, offset: int, limit: int) -> dict:
-	d = _visible_snippet(sid, viewer)
-	rows = get_comment_store().for_snippet(sid, offset, limit + 1)
+	"""Oldest first, leaving out comments by people the viewer can't see."""
+	sight = _Sight(viewer)
+	d = _visible_snippet(sid, viewer, sight)
+	rows = get_comment_store().for_snippet(sid, offset, limit + 1, sight.hidden())
 	return {
 		"comments": [_comment_doc(c, viewer, d["author"]) for c in rows[:limit]],
 		"next_offset": offset + limit if len(rows) > limit else None,
@@ -447,14 +769,17 @@ def comments(sid: str, viewer: str | None, offset: int, limit: int) -> dict:
 	}
 
 
-def add_comment(viewer: str, sid: str, text: str) -> dict:
+def add_comment(viewer: str, reader: dict, sid: str, text: str) -> dict:
+	"""Needs can_post, comments open on the snippet and everywhere, and the viewer and the
+	snippet's author able to see each other. A child comments only on their family's snippets."""
+	can_post(viewer, reader)
 	if not comments_enabled():
 		raise SocialForbidden("comments_paused", "Comments are paused for now.")
 	d = _visible_snippet(sid, viewer)
 	if not d.get("comments_open", True):
 		raise SocialForbidden("comments_closed", "The author turned comments off for this snippet.")
-	if get_block_store().is_blocked(d["author"], viewer):
-		raise SocialForbidden("blocked", "You can't comment on this author's snippets.")
+	if not can_see(d["author"], viewer):
+		raise SocialForbidden("family_only", "You can comment on snippets from your family.")
 	text = clean(text, COMMENT_MAX, "comment")
 	who = person(viewer)
 	c = get_comment_store().add({"snippet": sid, "snippet_author": d["author"], "sub": viewer, "commenter": who, "text": text})
@@ -516,7 +841,8 @@ def _report_content(r: dict) -> dict | None:
 		return None
 	author = reader.get("author") or {}
 	text = "\n".join(x for x in (author.get("pen_name"), author.get("bio")) if x)
-	return {"text": text, "by": person(r["target_sub"]), "removed": not _author_on(reader) and not reader.get("profile_public")}
+	removed = is_suspended(r["target_sub"]) or (not _author_on(reader) and not reader.get("profile_public"))
+	return {"text": text, "by": person(r["target_sub"]), "removed": removed}
 
 
 def _admin_report(r: dict) -> dict:
@@ -538,8 +864,9 @@ def admin_reports(status: str | None, offset: int, limit: int) -> dict:
 
 
 def resolve_report(app, rid: str, action: str) -> dict:
-	"""`remove` takes the content down (a snippet or comment; for a profile, turns off author mode
-	and makes it private) and closes every open report of it; `dismiss` closes this report."""
+	"""`remove` takes the content down (a snippet or comment; for a profile, turns off author mode,
+	makes it private and suspends the member) and closes every open report of it; `dismiss`
+	closes this report."""
 	store = get_report_store()
 	r = store.get(rid)
 	if not r:
@@ -556,10 +883,26 @@ def resolve_report(app, rid: str, action: str) -> dict:
 			get_comment_store().set_removed(r["target"])
 			get_snippet_store().add_comments(c["snippet"], -1)
 	elif r.get("target_sub"):
+		# With open posting, a private profile alone doesn't stop someone: suspend them too.
+		get_suspension_store().suspend(r["target_sub"])
 		app.disable_author(r["target_sub"])
 		app.set_profile_public(r["target_sub"], False)
 	store.resolve_target(r["kind"], r["target"], "removed")
 	return _admin_report(store.get(rid) or r)
+
+
+def suspend(username: str, on: bool) -> dict:
+	"""Suspend a member, or lift it. Raises SocialNotFound."""
+	sub = sub_for_username(username)
+	if not sub:
+		raise SocialNotFound("No member goes by that name.")
+	store = get_suspension_store()
+	if on:
+		store.suspend(sub)
+	else:
+		store.lift(sub)
+	d = store.get(sub)
+	return {"username": username, "suspended": d is not None, "suspended_at": d["at"] if d else None}
 
 
 def settings() -> dict:
@@ -588,3 +931,33 @@ def own_author_doc(reader: dict) -> dict | None:
 		return None
 	return {"enabled": bool(a.get("enabled")), "pen_name": a.get("pen_name"), "bio": a.get("bio", ""), "links": a.get("links", []), "since": a.get("since")}
 
+
+# --- erasure ---
+
+
+def erase_member(sub: str) -> None:
+	"""Forget a member's social and family data when they erase their bookd account: their
+	snippets with the comments and reactions on them, their own comments, the reactions they gave
+	(the counts they touched are recounted), follows and blocks both ways, add requests as child
+	or owner, lends, and their family rows. Reports they sent stay without their name, and a
+	suspension stays, so coming back doesn't lift it."""
+	snippets, comments_, likes = get_snippet_store(), get_comment_store(), get_like_store()
+	own = snippets.ids_by_author(sub)
+	comments_.delete_for_snippets(own)
+	likes.delete_targets("snippet", own)
+	snippets.delete_all(sub)
+	for sid, n in comments_.delete_by(sub).items():
+		snippets.add_comments(sid, -n)
+	touched = {r["target"] for r in likes.delete_all(sub) if r["kind"] == "snippet"}
+	for sid in touched - set(own):
+		_recount(sid)
+	get_follow_store().delete_all(sub)
+	get_block_store().delete_all(sub)
+	get_add_request_store().delete_all(sub)
+	get_shared_book_store().delete_all(sub)
+	get_lend_store().delete_all(sub)
+	get_report_store().forget_reporter(sub)
+	families = get_family_store()
+	# An owner's family ends, and each member's child flag and switches reset with it.
+	families.delete_family(sub)
+	families.delete_member(sub)

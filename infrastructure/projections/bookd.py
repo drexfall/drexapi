@@ -2,15 +2,18 @@ from eventsourcing.dispatch import singledispatchmethod
 from eventsourcing.system import ProcessApplication
 
 from domain.bookd.aggregate import Reader
-from domain.bookd.tiers import FREE_TIER, tier_id
+from domain.bookd.tiers import FREE_TIER, TIERS, legacy_plan, v2_plan
 from infrastructure.persistence.bookd import get_reader_store
 
 
 def _fresh(rid: str, sub: str, ts: str) -> dict:
+	# A new doc is written by this build, so its tier is a v2 id (plan_v 2). Docs from before plans v2
+	# have no plan_v and read through tiers.plan_of.
 	return {
-		"id": rid, "sub": sub, "tier": FREE_TIER, "renews_at": None,
-		"unlocks": {}, "my_list": [], "created_at": ts, "updated_at": ts,
+		"id": rid, "sub": sub, "tier": FREE_TIER, "family": False, "duo": False, "plan_v": 2, "renews_at": None,
+		"unlocks": {}, "adds": {}, "my_list": [], "created_at": ts, "updated_at": ts,
 		"term": None, "adult_confirmed_at": None, "profile_public": False, "author": None,
+		"deactivated_at": None, "share_reading": None,
 	}
 
 
@@ -28,27 +31,28 @@ class BookdReadModel(ProcessApplication):
 		doc["updated_at"] = e.timestamp.isoformat()
 		store.upsert(doc)
 
+	def _set_plan(self, e, tier: str, term: str | None, renews_at: str | None) -> None:
+		# tier, family, duo and plan_v go together: a doc with a v2 tier and no plan_v would read as v1.
+		# Only plan handlers write plan_v. family and duo follow from the tier.
+		group = TIERS[tier].group  # type: ignore[index]
+		self._patch(e, lambda doc: doc.update(tier=tier, family=group, duo=tier == "duo", plan_v=2, term=term, renews_at=renews_at))
+
 	@policy.register
 	def _joined(self, e: Reader.Joined, processing_event):
 		get_reader_store().upsert(_fresh(str(e.originator_id), e.sub, e.timestamp.isoformat()))
 
 	@policy.register
 	def _plan(self, e: Reader.PlanChanged, processing_event):
-		def fn(doc):
-			doc["tier"] = tier_id(e.tier)
-			doc["renews_at"] = e.renews_at
-			doc["term"] = None
-
-		self._patch(e, fn)
+		self._set_plan(e, legacy_plan(e.tier), None, e.renews_at)
 
 	@policy.register
 	def _bought(self, e: Reader.PlanBought, processing_event):
-		def fn(doc):
-			doc["tier"] = tier_id(e.tier)
-			doc["term"] = e.term
-			doc["renews_at"] = e.renews_at
+		self._set_plan(e, legacy_plan(e.tier), e.term, e.renews_at)
 
-		self._patch(e, fn)
+	@policy.register
+	def _plan_set(self, e: Reader.PlanSet, processing_event):
+		tier = v2_plan(e.tier, bool(getattr(e, "family", False)), bool(getattr(e, "duo", False)))
+		self._set_plan(e, tier, getattr(e, "term", "monthly"), e.renews_at)
 
 	@policy.register
 	def _adult(self, e: Reader.AdultConfirmed, processing_event):
@@ -78,11 +82,28 @@ class BookdReadModel(ProcessApplication):
 		self._patch(e, lambda doc: doc.update(author={**(doc.get("author") or {}), "enabled": False}))
 
 	@policy.register
+	def _share_reading(self, e: Reader.ReadingShareChanged, processing_event):
+		self._patch(e, lambda doc: doc.update(share_reading=bool(getattr(e, "on", False))))
+
+	@policy.register
 	def _unlocked(self, e: Reader.BookUnlocked, processing_event):
 		def fn(doc):
-			books = doc["unlocks"].get(e.period, [])
+			unlocks = doc.get("unlocks") or {}
+			books = unlocks.get(e.period, [])
 			if e.book not in books:
-				doc["unlocks"] = {**doc["unlocks"], e.period: [*books, e.book]}
+				doc["unlocks"] = {**unlocks, e.period: [*books, e.book]}
+
+		self._patch(e, fn)
+
+	@policy.register
+	def _added(self, e: Reader.BookAdded, processing_event):
+		def fn(doc):
+			if not any(i["book"] == e.book for i in doc["my_list"]):
+				doc["my_list"] = [{"book": e.book, "added_at": e.at}, *doc["my_list"]]
+			adds = doc.get("adds") or {}
+			books = adds.get(e.period, [])
+			if e.book not in books:
+				doc["adds"] = {**adds, e.period: [*books, e.book]}
 
 		self._patch(e, fn)
 
@@ -102,7 +123,17 @@ class BookdReadModel(ProcessApplication):
 		self._patch(e, fn)
 
 	@policy.register
+	def _deactivated(self, e: Reader.Deactivated, processing_event):
+		self._patch(e, lambda doc: doc.update(deactivated_at=e.at))
+
+	@policy.register
+	def _reactivated(self, e: Reader.Reactivated, processing_event):
+		self._patch(e, lambda doc: doc.update(deactivated_at=None))
+
+	@policy.register
 	def _erased(self, e: Reader.Erased, processing_event):
 		doc = get_reader_store().get(str(e.originator_id))
 		if doc:
-			get_reader_store().upsert(_fresh(doc["id"], doc["sub"], doc["created_at"]) | {"updated_at": e.timestamp.isoformat()})
+			# The month's adds stay spent, as they do on the aggregate.
+			fresh = _fresh(doc["id"], doc["sub"], doc["created_at"]) | {"adds": doc.get("adds") or {}}
+			get_reader_store().upsert(fresh | {"updated_at": e.timestamp.isoformat()})

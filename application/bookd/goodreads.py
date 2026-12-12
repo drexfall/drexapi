@@ -10,7 +10,9 @@ title and author surname. Rows whose book isn't in the catalog are reported and 
 What a matched row becomes:
 - a rating and/or review: a bookd review (kept when the member already reviewed the book,
   unless they ask to overwrite)
-- a shelf the member picked: the book is saved to their Library
+- a shelf the member picked: the book is added to their Library, which spends this month's books
+  (currently-reading first, then read, then the rest, each in file order) until none are left;
+  the dry run lists which fit and which don't
 - currently-reading: the book also shows under Reading now, from chapter 1, unless they've
   already started it here
 """
@@ -19,6 +21,7 @@ import csv
 import io
 import re
 import unicodedata
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from html import unescape
@@ -58,6 +61,8 @@ class Match:
     row: Row
     # every shelf any row for this book was on
     shelves: set[str] = field(default_factory=set)
+    # where the book's first row sits in the file
+    order: int = 0
 
 
 # --- reading the CSV ---
@@ -224,38 +229,84 @@ class Plan:
             "ratings": sum(1 for m in self.matches if m.row.rating is not None),
             "reviews": sum(1 for m in self.matches if m.row.review),
             "shelves": sorted(shelves.values(), key=lambda s: (order.get(s["name"], 3), -s["rows"], s["name"])),
-            "matched": [
-                {
-                    "book": card(m.book),
-                    "goodreads_title": m.row.title,
-                    "rating": None if m.row.rating is None else m.row.rating * 20,
-                    "has_review": bool(m.row.review),
-                    "shelves": sorted(m.shelves),
-                }
-                for m in self.matches[:REPORT_MATCHED]
-            ],
+            "matched": [match_doc(m, card) for m in self.matches[:REPORT_MATCHED]],
             "unmatched": [
                 {"title": r.title, "author": r.author, "shelf": r.shelf}
                 for r in self.unmatched[:REPORT_UNMATCHED]
             ],
+            # the shelved books that fit in this month's books, and the ones that don't (see split_adds)
+            "fits": [],
+            "over": [],
             "applied": None,
         }
+
+
+def match_doc(m: Match, card) -> dict:
+    """A matched book as the report lists it (GoodreadsMatch)."""
+    return {
+        "book": card(m.book),
+        "goodreads_title": m.row.title,
+        "rating": None if m.row.rating is None else m.row.rating * 20,
+        "has_review": bool(m.row.review),
+        "shelves": sorted(m.shelves),
+    }
 
 
 def plan(rows: list[Row], index: CatalogIndex, allow=None) -> Plan:
     """`allow(book)`: False for books this reader can't open (switched off, or not in their country)."""
     by_slug: dict[str, Match] = {}
     unmatched: list[Row] = []
-    for r in rows:
+    for i, r in enumerate(rows):
         book = index.find(r.title, r.author)
         if book is None or (allow is not None and not allow(book)):
             unmatched.append(r)
             continue
         m = by_slug.get(book["slug"])
         if m is None:
-            by_slug[book["slug"]] = Match(slug=book["slug"], book=book, row=r, shelves=set(r.shelves))
+            by_slug[book["slug"]] = Match(slug=book["slug"], book=book, row=r, shelves=set(r.shelves), order=i)
         else:
             m.row = _better(m.row, r)
             m.shelves |= set(r.shelves)
     matches = sorted(by_slug.values(), key=lambda m: m.book["title"])
     return Plan(rows=rows, matches=matches, unmatched=unmatched)
+
+
+# --- spending the month's books ---
+
+_ADD_FIRST = {READING_SHELF: 0, "read": 1}
+
+
+def adds_order(matches: list[Match], shelves: set[str]) -> list[Match]:
+    """The matches on `shelves`, in the order an import adds them: currently-reading, then read,
+    then the rest, each in file order."""
+    shelved = [m for m in matches if m.shelves & shelves]
+    return sorted(shelved, key=lambda m: (min(_ADD_FIRST.get(s, 2) for s in m.shelves & shelves), m.order))
+
+
+def split_adds(
+    ordered: list[Match],
+    in_library: Callable[[str], bool],
+    free: Callable[[str], bool],
+    left: int | None,
+    blocked: bool = False,
+) -> tuple[list[Match], list[Match]]:
+    """(fits, over): books already in the library, or added earlier this month, cost nothing and fit;
+    the others fit while `left` (None = unlimited) lasts. `blocked`, a child whose adds wait for
+    approval, adds nothing, so only books already in the library fit."""
+    fits: list[Match] = []
+    over: list[Match] = []
+    for m in ordered:
+        if in_library(m.slug):
+            fits.append(m)
+        elif blocked:
+            over.append(m)
+        elif free(m.slug):
+            fits.append(m)
+        elif left is None:
+            fits.append(m)
+        elif left > 0:
+            fits.append(m)
+            left -= 1
+        else:
+            over.append(m)
+    return fits, over

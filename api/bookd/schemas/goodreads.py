@@ -41,8 +41,12 @@ class GoodreadsApplied(CamelModel):
 	reviews_added: int
 	# already reviewed here, so left alone (overwrite was off)
 	reviews_kept: int
+	# books added to the library (the same as added, for older app builds)
 	library_added: int
 	reading_added: int
+	# shelved books added to the library, and the ones left out because this month's books ran out
+	added: int = 0
+	skipped: int = 0
 
 
 class GoodreadsReport(CamelModel):
@@ -56,5 +60,10 @@ class GoodreadsReport(CamelModel):
 	# the first 1,000 matched and 300 unmatched rows; the counts cover them all
 	matched: list[GoodreadsMatch]
 	unmatched: list[GoodreadsUnmatched]
+	# Shelved books in the order they're added (currently-reading, then read, then the rest): the
+	# ones that fit in this month's books (or are in the library already), and the ones that don't.
+	# The first 1,000 of each.
+	fits: list[GoodreadsMatch] = []
+	over: list[GoodreadsMatch] = []
 	# what the import did; null for a dry run
 	applied: GoodreadsApplied | None

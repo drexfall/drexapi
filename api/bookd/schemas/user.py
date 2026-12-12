@@ -1,7 +1,10 @@
+from typing import Literal
+
 from domain.bookd.tiers import TierId
 
 from api.bookd.schemas.base import CamelModel
 from api.bookd.schemas.plan import Term
+from api.bookd.schemas.sharing import ChildControls
 
 
 class OwnAuthor(CamelModel):
@@ -17,13 +20,17 @@ class User(CamelModel):
 	id: str
 	email: str | None
 	name: str
-	# what the member gets now: Peach once a timed plan lapses, Gold while a family covers them
+	# what the member gets now: Casual once a paid plan lapses, the group's plan while a Duo or Family covers them
 	tier: TierId
 	# what they bought, lapsed or not
 	own_tier: TierId | None = None
-	# the term of what they bought; null on Peach and on plans from before terms
+	# their own plan is a Duo or Family (they own it)
+	family: bool = False
+	# their own plan is a Duo
+	duo: bool = False
+	# the term of what they bought: monthly, annual or lifetime; null on Casual
 	term: Term | None = None
-	# when their own plan ends; null on Peach and Lifetime. Nothing renews by itself.
+	# when their own plan ends; null on Casual and Lifetime. Nothing renews by itself.
 	renews_at: str | None
 	expired: bool = False
 	# `tier` comes from a family they belong to
@@ -34,7 +41,15 @@ class User(CamelModel):
 	avatar_url: str | None = None
 	# their Auth0 token grants admin:bookd: the app shows them the bookd admin panel
 	is_admin: bool = False
-	# they confirmed they're 18 or over (needed for a public profile and author mode)
+	# they confirmed they're 18 or over (needed to post, for a public profile and for author mode)
 	adult_confirmed: bool = False
 	profile_public: bool = False
 	author: OwnAuthor | None = None
+	# share "is reading" snippets with followers; null until the app has asked them
+	share_reading: bool | None = None
+	# their place in a family: they own one, belong to one, or neither
+	family_role: Literal["owner", "member", "none"] = "none"
+	# a family child: the owner's switches below decide what they can do
+	child: bool = False
+	# the owner's switches; only for a child
+	controls: ChildControls | None = None

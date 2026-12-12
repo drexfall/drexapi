@@ -1,8 +1,11 @@
+from typing import Literal
+
 from api.bookd.schemas.book_card import BookCard
 from api.bookd.schemas.chapter_summary import ChapterSummary
 from api.bookd.schemas.narration import Narration
 from api.bookd.schemas.progress import Progress
 from api.bookd.schemas.rating_summary import RatingSummary
+from api.bookd.schemas.reviewer import Reviewer
 
 
 class BookDetail(BookCard):
@@ -10,7 +13,21 @@ class BookDetail(BookCard):
 	chapters: list[ChapterSummary]
 	narration: Narration
 	in_my_list: bool
+	# the member liked it, and how many have
+	liked: bool = False
+	likes: int = 0
+	# every chapter opens for the member: in their library, theirs, or lent to them (old builds)
 	unlocked: bool
+	# books adding it uses: 0 when they added it earlier this month, else 1
+	add_cost: Literal[0, 1] = 1
+	# a family child whose adds wait for the owner: needed (not asked yet) or pending (asked)
+	approval: Literal["needed", "pending"] | None = None
+	# Duo and Family: the member can share this book with their group (it's in their Library)
+	shareable: bool = False
+	# they share it
+	shared_by_me: bool = False
+	# someone in their group shares it with them, so every chapter opens
+	shared_by: Reviewer | None = None
 	progress: Progress | None
 	# star ratings from every reader; absent from older API builds
 	rating: RatingSummary | None = None

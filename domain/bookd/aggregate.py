@@ -2,15 +2,14 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 
 from eventsourcing.domain import Aggregate, event
 
-from domain.bookd.tiers import FREE_TIER, TIERS, is_term, is_tier, monthly_unlocks, sells, tier_id
+from domain.bookd.tiers import FREE_TIER, TIERS, is_term, is_tier, legacy_plan, v2_plan
 
 
-class UnlockRefused(Exception):
-	"""The member's plan has no unlocks left this month (or none at all)."""
+class QuotaReached(Exception):
+	"""No books left to add this month. `allowed` is the month's allowance."""
 
-	def __init__(self, reason: str, allowed: int | None):
-		super().__init__(reason)
-		self.reason = reason
+	def __init__(self, allowed: int | None):
+		super().__init__("limit_reached")
 		self.allowed = allowed
 
 
@@ -26,18 +25,26 @@ class Reader(Aggregate):
 	@event("Joined")
 	def __init__(self, sub: str):
 		self.sub = sub
+		# Books added each month: {"2026-12": ["dracula", ...]}. Outside _reset, so erasing an
+		# account can't hand back a month's books.
+		self.adds: dict[str, list[str]] = {}
 		self._reset()
 
 	def _reset(self) -> None:
 		self.tier = FREE_TIER
-		# ISO timestamp the paid period ends; None on a free plan
+		# the plan is a Duo or a Family, which the member owns (follows from tier)
+		self.family = False
+		# the plan is a Duo (follows from tier)
+		self.duo = False
+		# ISO timestamp the paid period ends; None on Casual and on Lifetime
 		self.renews_at: str | None = None
-		# {"2026-12": ["dracula", ...]}
+		# Old monthly unlocks and Lifetime's yearly count: {"2026-12": [...], "2026": [...]}. Nothing
+		# writes these now; they stay so old events replay, and never count against adds.
 		self.unlocks: dict[str, list[str]] = {}
 		# [{"book": slug, "added_at": iso}] newest first
 		self.my_list: list[dict] = []
-		# "monthly" / "annual" / "lifetime" for a bought plan; None on Peach and on plans from
-		# before terms (they were monthly)
+		# "monthly", "annual" or "lifetime" for a bought plan; None on Casual and on plans from before
+		# terms (they were monthly)
 		self.term: str | None = None
 		# ISO time the member confirmed they are 18 or over; only that is kept, not their birth date
 		self.adult_confirmed_at: str | None = None
@@ -46,71 +53,61 @@ class Reader(Aggregate):
 		# author mode: {"enabled", "pen_name", "bio", "links", "since"}; None if never turned on.
 		# Turned off it stays, hidden, so turning it back on brings back snippets and followers.
 		self.author: dict | None = None
+		# ISO time the member deactivated their account; None while active. Deactivated, their
+		# profile, reviews, snippets, comments and published books are hidden until they sign in again.
+		self.deactivated_at: str | None = None
+		# share "is reading" snippets with followers; None until the member is asked
+		self.share_reading: bool | None = None
 
 	# --- plan ---
 
-	def change_plan(self, tier: str, renews_at: str | None) -> None:
-		if not is_tier(tier):
-			raise ValueError(f"unknown tier: {tier}")
-		self._plan_changed(tier=tier, renews_at=None if TIERS[tier].price == 0 else renews_at)
+	def _take_plan(self, tier: str) -> None:
+		self.tier = tier
+		self.family = TIERS[tier].group  # type: ignore[index]
+		self.duo = tier == "duo"
 
 	@event("PlanChanged")
 	def _plan_changed(self, tier: str, renews_at: str | None) -> None:
-		# Old events carry the ids of the plans before Peach / Navy / Gold.
-		self.tier = tier_id(tier)
+		# Only events stored before plans v2: their ids map through LEGACY_V1.
+		self._take_plan(legacy_plan(tier))
 		self.renews_at = renews_at
 		self.term = None
 
-	def buy_plan(self, tier: str, term: str, renews_at: str | None) -> None:
-		"""A paid plan for `term`: renews_at is when it ends, None for Lifetime."""
-		if not (is_tier(tier) and is_term(term) and sells(tier, term)):
-			raise ValueError(f"{tier} isn't sold {term}")
-		self._plan_bought(tier=tier, term=term, renews_at=None if term == "lifetime" else renews_at)
-
 	@event("PlanBought")
 	def _plan_bought(self, tier: str, term: str, renews_at: str | None) -> None:
-		self.tier = tier_id(tier)
+		# Only events stored before plans v2, as above.
+		self._take_plan(legacy_plan(tier))
 		self.term = term
 		self.renews_at = renews_at
 
-	# --- monthly unlocks (no plan sells them now; kept for old events) ---
+	def set_plan(self, tier: str, renews_at: str | None, term: str | None = "monthly") -> None:
+		"""The member's plan from now on. renews_at is when it ends: None for Casual and Lifetime.
+		Whether it's a Duo or a Family follows from the tier. Setting the plan they already have
+		records nothing."""
+		if not is_tier(tier):
+			raise ValueError(f"unknown tier: {tier}")
+		if term is not None and not is_term(term):
+			raise ValueError(f"unknown term: {term}")
+		if (self.tier, self.renews_at, self.term) == (tier, renews_at, term):
+			return
+		group = TIERS[tier].group  # type: ignore[index]
+		self._plan_set(tier=tier, family=group, renews_at=renews_at, term=term, duo=tier == "duo")
 
-	def unlocks_used(self, period: str) -> int:
-		return len(self.unlocks.get(period, []))
+	@event("PlanSet")
+	def _plan_set(
+		self, tier: str, family: bool, renews_at: str | None, term: str | None = "monthly", duo: bool = False
+	) -> None:
+		# family and duo are stored for readers of the event log; the tier decides both. Events a draft
+		# of plans v2 wrote carry its ids, which v2_plan maps.
+		self._take_plan(v2_plan(tier, family, duo))
+		self.renews_at = renews_at
+		self.term = term
 
-	def has_unlocked(self, book: str, period: str) -> bool:
-		return book in self.unlocks.get(period, [])
-
-	def unlock(self, book: str, period: str) -> int:
-		"""Spend one of this month's unlocks on `book`. Returns unlocks used.
-
-		Unlocking a book twice in a month is free and records nothing."""
-		allowed = monthly_unlocks(self.tier)
-		if allowed == 0:
-			raise UnlockRefused("upgrade", allowed)
-		if allowed is None or self.has_unlocked(book, period):
-			return self.unlocks_used(period)
-		if self.unlocks_used(period) >= allowed:
-			raise UnlockRefused("limit_reached", allowed)
-		self._book_unlocked(book=book, period=period)
-		return self.unlocks_used(period)
+	# --- old monthly unlocks (nothing writes them now; kept so old events replay) ---
 
 	@event("BookUnlocked")
 	def _book_unlocked(self, book: str, period: str) -> None:
 		self.unlocks = {**self.unlocks, period: [*self.unlocks.get(period, []), book]}
-
-	# --- Lifetime's yearly cap (books opened past the free chapters, per calendar year) ---
-
-	def count_book(self, book: str, year: str, cap: int) -> int:
-		"""Count `book` against the year's cap. Returns books counted this year; a book already
-		counted this year is free. Raises UnlockRefused("limit_reached") at the cap.
-		Stored as unlocks under the year ("2026"), apart from the monthly periods ("2026-12")."""
-		if self.has_unlocked(book, year):
-			return self.unlocks_used(year)
-		if self.unlocks_used(year) >= cap:
-			raise UnlockRefused("limit_reached", cap)
-		self._book_unlocked(book=book, period=year)
-		return self.unlocks_used(year)
 
 	# --- age, public profile, author mode ---
 
@@ -159,16 +156,46 @@ class Reader(Aggregate):
 	def _author_disabled(self) -> None:
 		self.author = {**(self.author or {}), "enabled": False}
 
-	# --- Library (the saved list) ---
+	# --- reading status ---
+
+	def set_share_reading(self, on: bool) -> None:
+		# The first answer is recorded even when it's "off": None means never asked.
+		if self.share_reading is None or self.share_reading != bool(on):
+			self._reading_share_changed(on=bool(on))
+
+	@event("ReadingShareChanged")
+	def _reading_share_changed(self, on: bool) -> None:
+		self.share_reading = on
+
+	# --- Library (the saved list) and the monthly adds ---
 
 	def in_list(self, book: str) -> bool:
 		return any(i["book"] == book for i in self.my_list)
 
-	def add_to_list(self, book: str, at: str) -> None:
-		if not self.in_list(book):
+	def adds_used(self, period: str) -> int:
+		return len(self.adds.get(period, []))
+
+	def add_book(self, book: str, period: str, at: str, allowed: int | None) -> int:
+		"""Adds `book` to the library. Returns adds used this period.
+		In the library already: nothing happens. Added earlier this period: listed again for free (Listed).
+		Otherwise spends an add (BookAdded); raises QuotaReached when none are left."""
+		if self.in_list(book):
+			return self.adds_used(period)
+		if book in self.adds.get(period, []):
 			self._listed(book=book, at=at)
+			return self.adds_used(period)
+		if allowed is not None and self.adds_used(period) >= allowed:
+			raise QuotaReached(allowed)
+		self._book_added(book=book, period=period, at=at)
+		return self.adds_used(period)
+
+	@event("BookAdded")
+	def _book_added(self, book: str, period: str, at: str) -> None:
+		self.my_list = [{"book": book, "added_at": at}, *self.my_list]
+		self.adds = {**self.adds, period: [*self.adds.get(period, []), book]}
 
 	def remove_from_list(self, book: str) -> None:
+		# Removing gives no add back: the month's ledger keeps the book.
 		if self.in_list(book):
 			self._unlisted(book=book)
 
@@ -180,10 +207,29 @@ class Reader(Aggregate):
 	def _unlisted(self, book: str) -> None:
 		self.my_list = [i for i in self.my_list if i["book"] != book]
 
+	# --- deactivation ---
+
+	def deactivate(self, at: str) -> None:
+		if self.deactivated_at is None:
+			self._deactivated(at=at)
+
+	@event("Deactivated")
+	def _deactivated(self, at: str) -> None:
+		self.deactivated_at = at
+
+	def reactivate(self) -> None:
+		if self.deactivated_at is not None:
+			self._reactivated()
+
+	@event("Reactivated")
+	def _reactivated(self) -> None:
+		self.deactivated_at = None
+
 	# --- erasure ---
 
 	@event("Erased")
 	def erase(self) -> None:
-		"""The member deleted their bookd data (or their whole account): back to a
-		fresh member on the free plan. The sub stays, so signing in again reuses this stream."""
+		"""The member deleted their bookd data (or their whole account): back to a fresh member on
+		Casual. The sub stays, so signing in again reuses this stream. The month's adds stay
+		spent."""
 		self._reset()

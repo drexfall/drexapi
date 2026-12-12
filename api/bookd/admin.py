@@ -59,8 +59,9 @@ def update_book(slug: str, body: s.AdminBookPatch):
 
 @router.get("/members", response_model=s.AdminMembers)
 def members(offset: int = Query(default=0, ge=0), limit: int = Query(default=50, ge=1, le=200)):
-    """Members newest first, with plan, Library size, reviews and when they last read."""
-    return admin.members(offset, limit, get_accounts_app().get_by_sub)
+    """Members newest first, with plan, Library size, reviews, when they last read, and whether
+    they're suspended."""
+    return admin.members(offset, limit, get_accounts_app().get_by_sub, social.is_suspended)
 
 
 @router.get("/messages", response_model=s.Messages)
