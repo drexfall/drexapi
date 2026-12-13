@@ -213,12 +213,17 @@ class Comments(CamelModel):
 
 # --- reports ---
 
-ReportKind = Literal["snippet", "comment", "profile"]
-ReportReason = Literal["spam", "harassment", "sexual", "hate", "violence", "self_harm", "impersonation", "other"]
+ReportKind = Literal["snippet", "comment", "profile", "book"]
+# danger_person: dangerous for an individual; danger_children: dangerous for children; copyright:
+# a book in copyright that shouldn't be on bookd. A book takes only those three.
+ReportReason = Literal[
+	"danger_person", "danger_children", "copyright",
+	"spam", "harassment", "sexual", "hate", "violence", "self_harm", "impersonation", "other",
+]
 
 
 class ReportIn(CamelModel):
-	"""POST /reports. target: the snippet or comment id, or the profile's username."""
+	"""POST /reports. target: the snippet or comment id, the profile's username, or the book's slug."""
 	kind: ReportKind
 	target: str = Field(max_length=200)
 	reason: ReportReason

@@ -11,7 +11,7 @@ from api.bookd import schemas as s
 from api.deps import Principal, require_principal
 from api.permissions import BOOKD_ADMIN
 from application.accounts import get_accounts_app
-from application.bookd import epub_export, goodreads, queries, reviews, studio
+from application.bookd import discovery, epub_export, goodreads, queries, reviews, studio
 from application.bookd import plans as plan_rules
 from application.bookd.queries import chapter_lock
 from application.bookd.visibility import available, country_from, geo_allows, tags_of
@@ -39,6 +39,7 @@ from domain.bookd.tiers import (
 from infrastructure.config import Settings, get_settings
 from infrastructure.persistence.bookd import get_catalog_store, get_newsletter_store
 from infrastructure.persistence.bookd_ops import get_event_store, get_message_store, reader_uid
+from infrastructure.persistence.bookd_social import get_library_prefs_store
 from infrastructure.ratelimit import RateLimited, limiter
 
 PREFIX = "/bookd"
@@ -317,18 +318,77 @@ def newsletter(body: s.NewsletterIn, request: Request):
 # --- catalog ---
 
 
+def _split(v: str | None) -> list[str] | None:
+    return None if v is None else [x for x in v.split(",") if x.strip()][:40]
+
+
+def _taste(p: Principal | None, genres: str | None, langs: str | None, pins: str | None) -> discovery.Taste:
+    """What the Library suggests from: the query's genres, langs and pins when it sends any (a
+    guest's, kept on their device, or a member's as the app has them), else a member's saved
+    answers, else nothing picked (English)."""
+    if genres is not None or langs is not None or pins is not None:
+        return discovery.clean(_split(genres), _split(langs), _split(pins))
+    saved = get_library_prefs_store().get(p.sub) if p else None
+    if saved:
+        return discovery.clean(saved.get("genres"), saved.get("languages"), saved.get("pinned"))
+    return discovery.Taste()
+
+
 @router.get("/catalog", response_model=s.Catalog)
 def catalog(
     request: Request,
     row_offset: int = Query(default=0, ge=0),
     rows: int = Query(default=queries.CATALOG_ROWS_MAX, ge=0, le=queries.CATALOG_ROWS_MAX),
     books: int = Query(default=queries.ROW_LIMIT, ge=0, le=queries.ROW_PAGE_MAX),
+    genres: str | None = Query(default=None, max_length=600),
+    langs: str | None = Query(default=None, max_length=200),
+    pins: str | None = Query(default=None, max_length=600),
     p: Principal | None = Depends(maybe_member),
     app: Bookd = Depends(_app),
 ):
-    """The home screen: `rows` rows from `row_offset`, each with its first `books` books (more
-    from /catalog/rows/{id}). The hero and "Continue reading" come with the first page only."""
-    return queries.catalog(_reader(p, app), request_country(request), row_offset, rows, books)
+    """The Library: `rows` rows from `row_offset`, each with its first `books` books (more from
+    /catalog/rows/{id}). The hero and "Continue reading" come with the first page only. genres
+    (genre slugs), langs (language codes) and pins (row ids), comma-separated, say what the reader
+    picked; without them a member's saved answers apply."""
+    taste = _taste(p, genres, langs, pins)
+    return queries.catalog(_reader(p, app), request_country(request), row_offset, rows, books, taste)
+
+
+@router.get("/library/options", response_model=s.LibraryOptions)
+def library_options(request: Request):
+    """The genres and languages the welcome questions offer: those with books here."""
+    return queries.library_options(request_country(request))
+
+
+def _prefs_doc(sub: str) -> dict:
+    saved = get_library_prefs_store().get(sub)
+    if not saved:
+        return discovery.taste_doc(discovery.Taste())
+    t = discovery.clean(saved.get("genres"), saved.get("languages"), saved.get("pinned"))
+    return discovery.taste_doc(t, saved.get("set_at"))
+
+
+@router.get("/me/library-prefs", response_model=s.LibraryPrefs)
+def get_library_prefs(p: Principal = Depends(member)):
+    """The genres and languages the member picked, and the Library rows they pinned."""
+    return _prefs_doc(p.sub)
+
+
+@router.put("/me/library-prefs", response_model=s.LibraryPrefs, responses={429: {"model": s.ApiError}})
+def put_library_prefs(body: s.LibraryPrefsIn, p: Principal = Depends(member)):
+    """Save the welcome questions' answers or a change from Settings; only the fields sent change.
+    Unknown genres, languages and malformed row ids are dropped. 120 an hour."""
+    rate_limit("library-prefs", f"sub:{p.sub}", 120, 3600)
+    now = _prefs_doc(p.sub)
+    t = discovery.clean(
+        body.genres if body.genres is not None else now["genres"],
+        body.languages if body.languages is not None else now["languages"],
+        body.pinned if body.pinned is not None else now["pinned"],
+    )
+    saved = get_library_prefs_store().put(
+        p.sub, [discovery.genre_slug(g) for g in t.genres], list(t.languages), list(t.pinned)
+    )
+    return discovery.taste_doc(t, saved["set_at"])
 
 
 @router.get(
@@ -339,11 +399,16 @@ def catalog_row(
     request: Request,
     offset: int = Query(default=0, ge=0),
     limit: int = Query(default=queries.ROW_PAGE_MAX, ge=1, le=queries.ROW_PAGE_MAX),
+    genres: str | None = Query(default=None, max_length=600),
+    langs: str | None = Query(default=None, max_length=200),
+    pins: str | None = Query(default=None, max_length=600),
     p: Principal | None = Depends(maybe_member),
     app: Bookd = Depends(_app),
 ):
-    """More books of one home row, as the reader scrolls along it."""
-    row = queries.catalog_row(row_id, _reader(p, app), request_country(request), offset, limit)
+    """More books of one Library row, as the reader scrolls along it. Send the same genres, langs
+    and pins as /catalog, so the row is the same one."""
+    taste = _taste(p, genres, langs, pins)
+    row = queries.catalog_row(row_id, _reader(p, app), request_country(request), offset, limit, taste)
     if row is None:
         raise BookdError(404, "not_found", "There is no such row.")
     return row

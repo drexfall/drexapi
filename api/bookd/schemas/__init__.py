@@ -28,6 +28,7 @@ from api.bookd.schemas.goodreads import (
 	GoodreadsUnmatched,
 )
 from api.bookd.schemas.hero import Hero
+from api.bookd.schemas.library import LibraryGenre, LibraryLanguage, LibraryOptions, LibraryPrefs, LibraryPrefsIn
 from api.bookd.schemas.list_state import ListState
 from api.bookd.schemas.me import Me
 from api.bookd.schemas.me_after_plan_change import Checkout, MeAfterPlanChange
@@ -122,6 +123,11 @@ __all__ = [
 	"GoodreadsUnmatched",
 	"Hero",
 	"Lend",
+	"LibraryGenre",
+	"LibraryLanguage",
+	"LibraryOptions",
+	"LibraryPrefs",
+	"LibraryPrefsIn",
 	"LendIn",
 	"Lends",
 	"ListState",

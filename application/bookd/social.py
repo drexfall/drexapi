@@ -31,6 +31,7 @@ from infrastructure.persistence.bookd_social import (
 	get_flag_store,
 	get_follow_store,
 	get_lend_store,
+	get_library_prefs_store,
 	get_like_store,
 	get_report_store,
 	get_shared_book_store,
@@ -46,8 +47,13 @@ SNIPPET_MAX = 512
 WORKING_TITLE_MAX = 120
 COMMENT_MAX = 512
 REPORT_NOTE_MAX = 1000
-REPORT_REASONS = ("spam", "harassment", "sexual", "hate", "violence", "self_harm", "impersonation", "other")
-REPORT_KINDS = ("snippet", "comment", "profile")
+REPORT_REASONS = (
+	"danger_person", "danger_children", "copyright",
+	"spam", "harassment", "sexual", "hate", "violence", "self_harm", "impersonation", "other",
+)
+REPORT_KINDS = ("snippet", "comment", "profile", "book")
+# A book can only be reported as dangerous to someone, dangerous to children, or in copyright.
+BOOK_REPORT_REASONS = ("danger_person", "danger_children", "copyright")
 ADULT_AGE = 18
 STATUS_KINDS = ("reading", "published")
 REACTIONS = ("like", "dislike")
@@ -576,12 +582,17 @@ def delete_snippet(author: str, sid: str) -> None:
 
 
 def snippet(sid: str, viewer: str | None) -> dict:
+	if viewer:
+		# A shared link is still the feed: children only have the Library.
+		_check_feed(viewer)
 	d = _visible_snippet(sid, viewer)
 	return _snippet_docs([d], viewer)[0]
 
 
 def member_snippets(username: str, viewer: str | None, offset: int, limit: int) -> dict:
-	"""A member's snippets, newest first, for viewers who can see them."""
+	"""A member's snippets, newest first, for viewers who can see them. Not for children."""
+	if viewer:
+		_check_feed(viewer)
 	sub, _ = member_reader(username)
 	if not can_see(viewer, sub):
 		raise SocialNotFound("No member goes by that name.")
@@ -722,7 +733,9 @@ def liked_books(sub: str, offset: int, limit: int) -> dict:
 
 def liked_snippets(sub: str, offset: int, limit: int) -> dict:
 	"""The member's liked snippets, newest like first. Removed or hidden ones, and those by people
-	they can't see now, are left out."""
+	they can't see now, are left out. A child has none to show: the feed isn't theirs."""
+	if is_child(sub):
+		return {"snippets": [], "next_offset": None}
 	rows = get_like_store().by_sub(sub, "snippet", offset, limit + 1)
 	found = get_snippet_store().get_many([r["target"] for r in rows[:limit]])
 	docs = [d for r in rows[:limit] if (d := found.get(r["target"])) and not d.get("removed") and not d.get("hidden")]
@@ -758,7 +771,9 @@ def _comment_doc(c: dict, viewer: str | None, snippet_author: str) -> dict:
 
 
 def comments(sid: str, viewer: str | None, offset: int, limit: int) -> dict:
-	"""Oldest first, leaving out comments by people the viewer can't see."""
+	"""Oldest first, leaving out comments by people the viewer can't see. Not for children."""
+	if viewer:
+		_check_feed(viewer)
 	sight = _Sight(viewer)
 	d = _visible_snippet(sid, viewer, sight)
 	rows = get_comment_store().for_snippet(sid, offset, limit + 1, sight.hidden())
@@ -805,8 +820,18 @@ def delete_comment(viewer: str, cid: str) -> None:
 def report(viewer: str, kind: str, target: str, reason: str, note: str) -> None:
 	if kind not in REPORT_KINDS or reason not in REPORT_REASONS:
 		raise SocialInvalid("Pick what you're reporting and why.")
+	if kind == "book" and reason not in BOOK_REPORT_REASONS:
+		raise SocialInvalid("Pick what you're reporting and why.")
 	target_sub = None
-	if kind == "snippet":
+	if kind == "book":
+		b = get_catalog_store().book(target)
+		if not b or b.get("disabled"):
+			raise SocialNotFound("That book isn't here.")
+		# Imported here: studio imports this module.
+		from application.bookd import studio
+
+		target_sub = studio.owner_of(target)
+	elif kind == "snippet":
 		d = get_snippet_store().get(target)
 		if not d or d.get("removed"):
 			raise SocialNotFound("That snippet isn't here.")
@@ -830,6 +855,12 @@ def report(viewer: str, kind: str, target: str, reason: str, note: str) -> None:
 
 def _report_content(r: dict) -> dict | None:
 	"""What was reported, as it is now, for the admin queue."""
+	if r["kind"] == "book":
+		b = get_catalog_store().book(r["target"])
+		if not b:
+			return None
+		by = person(r["target_sub"]) if r.get("target_sub") else {"name": b.get("author") or "Unknown", "username": None, "avatar_url": None}
+		return {"text": f"{b['title']} by {b.get('author', '')}".strip(), "by": by, "removed": bool(b.get("disabled"))}
 	if r["kind"] == "snippet":
 		d = get_snippet_store().get(r["target"])
 		return {"text": d["text"], "by": person(d["author"]), "removed": bool(d.get("removed"))} if d else None
@@ -873,7 +904,12 @@ def resolve_report(app, rid: str, action: str) -> dict:
 		raise SocialNotFound("That report isn't here.")
 	if action == "dismiss":
 		return _admin_report(store.resolve(rid, "dismissed") or r)
-	if r["kind"] == "snippet":
+	if r["kind"] == "book":
+		# Switched off, as from the admin panel's Books: an admin can switch it back on there.
+		from application.bookd import admin as book_admin
+
+		book_admin.update_book(r["target"], False, None, None)
+	elif r["kind"] == "snippet":
 		d = get_snippet_store().get(r["target"])
 		if d and not d.get("removed"):
 			get_snippet_store().update(r["target"], {"removed": True})
@@ -955,6 +991,7 @@ def erase_member(sub: str) -> None:
 	get_block_store().delete_all(sub)
 	get_add_request_store().delete_all(sub)
 	get_shared_book_store().delete_all(sub)
+	get_library_prefs_store().delete(sub)
 	get_lend_store().delete_all(sub)
 	get_report_store().forget_reporter(sub)
 	families = get_family_store()

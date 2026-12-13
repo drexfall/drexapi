@@ -1,12 +1,11 @@
-import random
 import threading
 import time
-import zlib
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from application.bookd import plans, reviews
+from application.bookd import discovery, plans, reviews
+from application.bookd.discovery import Taste
 from application.bookd.goodreads import CatalogIndex
 from application.bookd.visibility import available, tag_slug, tags_of
 from domain.bookd import languages
@@ -26,25 +25,8 @@ from infrastructure.persistence.bookd import (
 )
 from infrastructure.persistence.bookd_social import get_lend_store, get_like_store
 
-GENRE_ROWS = [
-    "Classics",
-    "Adventure",
-    "Romance",
-    "Mystery",
-    "Horror",
-    "Science Fiction",
-    "Fantasy",
-    "Satire",
-    "Short Stories",
-    "Poetry",
-    "Drama",
-    "Myths & Folklore",
-    "Children's",
-    "Humour",
-    "Philosophy",
-    "Biography",
-    "Travel",
-]
+# The genres with Library rows (discovery.GENRES); studio.py reads them from here too.
+GENRE_ROWS = discovery.GENRES
 SEARCH_LIMIT = 50
 CONTINUE_LIMIT = 20
 # A home row holds this many books; a bigger shelf shows a different selection each day.
@@ -117,21 +99,6 @@ def refresh_books() -> None:
     global _books_cache
     with _books_lock:
         _books_cache = (0.0, [])
-
-
-def _row_id(kind: str, name: str) -> str:
-    """"Science Fiction" -> "genre-science-fiction"; "Children's" -> "genre-childrens"."""
-    slug = name.lower().replace("&", "and").replace("'", "")
-    return f"{kind}-{'-'.join(slug.split())}"
-
-
-def _shelf(books: list[dict], key: str, day: int) -> list[dict]:
-    """Up to ROW_LIMIT books: all of a small shelf, a daily-rotating pick of a big one."""
-    if len(books) <= ROW_LIMIT:
-        return books
-    pick = random.Random(day * 1_000_003 + zlib.crc32(key.encode())).sample(books, ROW_LIMIT)
-    # Books with cover art lead the row.
-    return sorted(pick, key=lambda b: not b.get("cover_url"))
 
 
 @dataclass(frozen=True)
@@ -324,44 +291,100 @@ def progress_doc(p: dict, chapter_count: int) -> dict:
     }
 
 
-def _catalog_rows(reader: dict | None, books: list[dict], day: int) -> list[tuple[str, str, list[dict]]]:
-    """Every home row in order, as (id, title, its books). Cheap: cards are made only for the
-    page of a row that is asked for."""
+# A suggestion row needs this many books the member hasn't seen higher up the Library (or owns);
+# with fewer it has run out, and the warmest genre after it takes its place.
+MIN_FRESH = 4
+# The first books of a row count as seen for the rows below it.
+ROW_HEAD = 8
+
+
+def _catalog_rows(
+    reader: dict | None, books: list[dict], day: int, taste: Taste | None = None, country: str | None = None,
+) -> list[tuple[str, str, list[dict]]]:
+    """Every Library row in order, as (id, title, its books). Cheap: cards are made only for the
+    page of a row that is asked for.
+
+    From the top: the member's list (less the books they're reading, which Continue reading has),
+    pinned rows, popular in their country, Top in each genre they picked, Popular in each language
+    they picked (when they picked more than one), Where to start and With audiobooks, then every
+    other genre, warmest to the picked ones first (the genre web, discovery.py). Suggestion rows
+    leave out books the member owns; a book near the start of one row moves to the back of rows
+    below it; and a row with fewer than MIN_FRESH new books has run out and is left out, so the
+    next-warmest genre takes its place."""
+    taste = taste or Taste()
     by_slug = {b["slug"]: b for b in books}
     rows: list[tuple[str, str, list[dict]]] = []
+    owned: set[str] = set()
     if reader is not None:
+        reading = {p["book"] for p in get_progress_store().recent(reader["sub"], CONTINUE_LIMIT)}
         mine = [by_slug[i["book"]] for i in reader["my_list"] if i["book"] in by_slug]
-        if mine:
-            rows.append(("my-list", "Library", mine))
+        owned = {b["slug"] for b in mine}
+        rest = [b for b in mine if b["slug"] not in reading]
+        if rest:
+            rows.append(("my-list", "More on your list", rest))
 
-    def shelf(row_id: str, title: str, picked: list[dict]) -> None:
+    langs_on = set(taste.languages)
+    pool = [b for b in books if (b.get("language") or "en") in langs_on]
+    scores, _ = discovery.popularity()
+
+    # Candidate rows in the order they'd show unpinned: (id, title, books ranked).
+    cands: list[tuple[str, str, list[dict]]] = []
+
+    def add(row_id: str, title: str, picked: list[dict], by: dict[str, float] | None = None) -> None:
         if picked:
-            rows.append((row_id, title, _shelf(picked, row_id, day)))
+            cands.append((row_id, title, discovery.ranked(picked, by or scores, row_id, day)))
 
-    featured = [b for b in books if b.get("featured")]
-    shelf("start-here", "Where to start", featured)
-    shelf("narrated", "With audiobooks", [b for b in books if b.get("has_narration")])
+    local_scores, local_events = discovery.popularity(country) if country else ({}, 0)
+    if country and local_events >= discovery.COUNTRY_MIN_EVENTS:
+        add(f"popular-{country.lower()}", discovery.country_title(country), pool, local_scores)
+    else:
+        add("popular", "Popular on bookd", pool)
 
-    by_lang: dict[str, list[dict]] = {}
-    for b in books:
-        by_lang.setdefault(b.get("language") or "en", []).append(b)
-    many_languages = len(by_lang) > 1
+    def genre_row(genre: str) -> None:
+        add(f"genre-{discovery.genre_slug(genre)}", f"Top in {genre}", [b for b in pool if genre in b.get("genres", [])])
 
-    def language_rows(codes) -> None:
-        for code in codes:
-            if code in by_lang and code != "en":
-                en, own = languages.LANGUAGES.get(code, (code, code))
-                shelf(f"lang-{code}", en if own == en else f"{en} · {own}", by_lang[code])
+    for g in taste.genres:
+        genre_row(g)
+    if len(taste.languages) > 1:
+        for code in taste.languages:
+            add(f"lang-{code}", f"Popular in {languages.name(code)}", [b for b in books if (b.get("language") or "en") == code])
+    featured = [b for b in pool if b.get("featured")]
+    if not taste.genres:
+        add("start-here", "Where to start", featured)
+    add("narrated", "With audiobooks", [b for b in pool if b.get("has_narration")])
+    web = discovery.genre_web(books)
+    for g, _warmth in web.after(list(taste.genres)):
+        genre_row(g)
+    if taste.genres:
+        add("start-here", "Where to start", featured)
 
-    # Indian languages before genres, the rest of the world after.
-    language_rows(c for c in languages.LANGUAGES if c in languages.INDIAN)
-    for genre in GENRE_ROWS:
-        # With many languages, genre rows stay in English so a row reads as one shelf.
-        pool = by_lang.get("en", []) if many_languages else books
-        shelf(_row_id("genre", genre), genre, [b for b in pool if genre in b.get("genres", [])])
-    language_rows([c for c in languages.LANGUAGES if c not in languages.INDIAN]
-                  + sorted(c for c in by_lang if c not in languages.LANGUAGES))
+    # Pinned rows go first, in the order pinned.
+    pins = {r: i for i, r in enumerate(taste.pinned)}
+    cands.sort(key=lambda c: pins.get(c[0], len(pins)))
+
+    seen: set[str] = set()
+    for row_id, title, picked in cands:
+        picked = [b for b in picked if b["slug"] not in owned]
+        fresh = [b for b in picked if b["slug"] not in seen]
+        if len(fresh) < MIN_FRESH and row_id not in pins:
+            continue
+        picked = fresh + [b for b in picked if b["slug"] in seen]
+        if not picked:
+            continue
+        rows.append((row_id, title, picked[:ROW_LIMIT]))
+        seen.update(b["slug"] for b in picked[:ROW_HEAD])
     return rows
+
+
+def _genre_fallback(row_id: str, books: list[dict], day: int) -> tuple[str, str, list[dict]] | None:
+    """A genre's row on its own, when the Library left it out for this member (a book page's
+    "More like this" asks for genre rows by id)."""
+    genre = discovery.GENRE_BY_SLUG.get(row_id.removeprefix("genre-")) if row_id.startswith("genre-") else None
+    if genre is None:
+        return None
+    picked = [b for b in books if genre in b.get("genres", [])]
+    scores, _ = discovery.popularity()
+    return (row_id, f"Top in {genre}", discovery.ranked(picked, scores, row_id, day)[:ROW_LIMIT]) if picked else None
 
 
 def _row_page(row_id: str, title: str, picked: list[dict], offset: int, limit: int) -> dict:
@@ -386,12 +409,14 @@ def catalog(
     row_offset: int = 0,
     row_limit: int = CATALOG_ROWS_MAX,
     book_limit: int = ROW_LIMIT,
+    taste: Taste | None = None,
 ) -> dict:
-    """The home screen, a few rows at a time, each row's first `book_limit` books. The hero and
-    "Continue reading" come with the first page only."""
+    """The Library, a few rows at a time, each row's first `book_limit` books. The hero and
+    "Continue reading" come with the first page only. `taste`: the genres and languages the
+    member picked and the rows they pinned (Taste() for none)."""
     books = [b for b in _books() if available(b, country)]
     day = _today()
-    specs = _catalog_rows(reader, books, day)
+    specs = _catalog_rows(reader, books, day, taste, country)
     end = row_offset + row_limit
 
     hero_doc = None
@@ -420,14 +445,37 @@ def catalog(
 
 
 def catalog_row(
-    row_id: str, reader: dict | None, country: str | None, offset: int, limit: int
+    row_id: str, reader: dict | None, country: str | None, offset: int, limit: int, taste: Taste | None = None,
 ) -> dict | None:
-    """More of one home row, for scrolling it sideways. None if there is no such row today."""
+    """More of one Library row, for scrolling it sideways. None if there is no such row today."""
     books = [b for b in _books() if available(b, country)]
-    for i, t, picked in _catalog_rows(reader, books, _today()):
+    day = _today()
+    for i, t, picked in _catalog_rows(reader, books, day, taste, country):
         if i == row_id:
             return _row_page(i, t, picked, offset, limit)
-    return None
+    alone = _genre_fallback(row_id, books, day)
+    return _row_page(*alone, offset, limit) if alone else None
+
+
+def library_options(country: str | None) -> dict:
+    """What the welcome questions offer: each genre and language with books here, and how many."""
+    books = [b for b in _books() if available(b, country) and not b.get("disabled")]
+    per_genre = {g: 0 for g in discovery.GENRES}
+    per_lang: dict[str, int] = {}
+    for b in books:
+        for g in b.get("genres", []):
+            if g in per_genre:
+                per_genre[g] += 1
+        code = b.get("language") or "en"
+        per_lang[code] = per_lang.get(code, 0) + 1
+    return {
+        "genres": [{"slug": discovery.genre_slug(g), "name": g, "count": n} for g, n in per_genre.items() if n],
+        "languages": [
+            {"code": c, "name": languages.LANGUAGES[c][0], "own_name": languages.LANGUAGES[c][1], "count": per_lang[c]}
+            for c in languages.LANGUAGES
+            if per_lang.get(c)
+        ],
+    }
 
 
 def search(q: str, country: str | None = None, offset: int = 0, limit: int = SEARCH_LIMIT) -> dict:

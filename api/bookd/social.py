@@ -437,7 +437,7 @@ def delete_comment(cid: str, p: Principal = Depends(member)):
 
 @router.post("/reports", response_model=s.Ok, responses={400: _ERR, 404: _ERR, 429: _ERR})
 def report(body: s.ReportIn, p: Principal = Depends(member)):
-	"""Report a snippet, comment or profile to the admins. 20 an hour."""
+	"""Report a snippet, comment, profile or book to the admins. 20 an hour."""
 	rate_limit("report", f"sub:{p.sub}", 20, 3600)
 	try:
 		social.report(p.sub, body.kind, body.target, body.reason, body.note)

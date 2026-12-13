@@ -664,6 +664,13 @@ class LikeStore:
 	def count_dislikes(self, kind: str, target: str) -> int:
 		return self._c.count({"kind": kind, "target": target, "value": "dislike"})
 
+	def like_counts(self, kind: str) -> dict[str, int]:
+		"""{target: likes} over every target of `kind`, for the library's popularity (cached there)."""
+		out: dict[str, int] = {}
+		for d in self._c.find({"kind": kind, "value": {"$ne": "dislike"}}):
+			out[d["target"]] = out.get(d["target"], 0) + 1
+		return out
+
 	def by_sub(self, sub: str, kind: str, offset: int, limit: int) -> list[dict]:
 		"""The member's likes, newest first; dislikes stay out."""
 		return self._c.find({"sub": sub, "kind": kind, "value": {"$ne": "dislike"}}, [("at", DESC)], offset, limit)
@@ -810,6 +817,29 @@ class SharedBookStore:
 		self._c.delete_many({"sub": sub})
 
 
+# --- library preferences ---
+
+
+class LibraryPrefsStore:
+	"""What a member told the welcome questions, and the shelves they pinned: {id = sub, sub,
+	genres (genre slugs, in the order picked), languages (BCP-47 codes), pinned (catalog row ids,
+	pinned first at the top), set_at}. Guests keep the same on their device."""
+
+	def __init__(self) -> None:
+		self._c = _coll("bookd_library_prefs", [])
+
+	def get(self, sub: str) -> dict | None:
+		return self._c.get(sub)
+
+	def put(self, sub: str, genres: list[str], languages: list[str], pinned: list[str]) -> dict:
+		doc = {"id": sub, "sub": sub, "genres": genres, "languages": languages, "pinned": pinned, "set_at": _now()}
+		self._c.upsert(doc)
+		return doc
+
+	def delete(self, sub: str) -> None:
+		self._c.delete_many({"id": sub})
+
+
 # --- selection ---
 
 _override: dict | None = None
@@ -834,7 +864,7 @@ _CLASSES = {
 	"follows": FollowStore, "blocks": BlockStore, "snippets": SnippetStore, "comments": CommentStore,
 	"reports": ReportStore, "lends": LendStore, "families": FamilyStore, "flags": FlagStore,
 	"likes": LikeStore, "suspensions": SuspensionStore, "add_requests": AddRequestStore,
-	"shared_books": SharedBookStore,
+	"shared_books": SharedBookStore, "library_prefs": LibraryPrefsStore,
 }
 _ATTRS = {name: ("_families", "_members") if name == "families" else ("_c",) for name in _CLASSES}
 
@@ -894,3 +924,7 @@ def get_add_request_store() -> AddRequestStore:
 
 def get_shared_book_store() -> SharedBookStore:
 	return _get("shared_books")
+
+
+def get_library_prefs_store() -> LibraryPrefsStore:
+	return _get("library_prefs")

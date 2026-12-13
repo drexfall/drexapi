@@ -86,6 +86,15 @@ class InMemoryEventStore:
 		c = Counter(d["book"] for d in self._since(days) if d["type"] == kind and d.get("book") in want)
 		return dict(c)
 
+	def book_counts(self, days: int, types: list[str], country: str | None = None) -> dict[str, dict[str, int]]:
+		"""{book: {type: n}} over events of `types` (from `country` when given), for popularity."""
+		out: dict[str, dict[str, int]] = {}
+		for d in self._since(days):
+			if d["type"] in types and d.get("book") and (country is None or d.get("country") == country):
+				per = out.setdefault(d["book"], {})
+				per[d["type"]] = per.get(d["type"], 0) + 1
+		return out
+
 
 class MongoEventStore:
 	def __init__(self) -> None:
@@ -162,6 +171,19 @@ class MongoEventStore:
 			{"$group": {"_id": "$book", "n": {"$sum": 1}}},
 		])
 		return {r["_id"]: r["n"] for r in rows}
+
+	def book_counts(self, days: int, types: list[str], country: str | None = None) -> dict[str, dict[str, int]]:
+		extra: dict = {"type": {"$in": types}, "book": {"$nin": [None, ""]}}
+		if country is not None:
+			extra["country"] = country
+		rows = self._coll.aggregate([
+			self._match(days, **extra),
+			{"$group": {"_id": {"book": "$book", "type": "$type"}, "n": {"$sum": 1}}},
+		])
+		out: dict[str, dict[str, int]] = {}
+		for r in rows:
+			out.setdefault(r["_id"]["book"], {})[r["_id"]["type"]] = r["n"]
+		return out
 
 
 # --- messages (DMCA, book requests, feedback) ---
