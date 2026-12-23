@@ -244,6 +244,7 @@ def me(
             "duo": duo_of(reader),
             "term": reader.get("term"),
             "renews_at": reader.get("renews_at"),
+            "auto_renew": bool(reader.get("auto_renew")),
             "expired": e.expired,
             "via_family": e.via_family,
             "avatar_url": avatar_url or None,

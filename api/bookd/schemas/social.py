@@ -271,12 +271,25 @@ class MemberSuspension(CamelModel):
 
 
 class SocialSettings(CamelModel):
+	# off: no feed, snippets, comments, reactions or follows for anyone (403 feed_off); nothing is deleted
+	feed_enabled: bool
 	# off pauses new comments everywhere
 	comments_enabled: bool
+	# on: the web app's nav shows the width button (pages in the centred column, or the window's full width)
+	layout_toggle_enabled: bool
 
 
 class SocialSettingsIn(CamelModel):
+	feed_enabled: bool | None = None
 	comments_enabled: bool | None = None
+	layout_toggle_enabled: bool | None = None
+
+
+class Features(CamelModel):
+	"""GET /features: the admins' switches the app needs, signed in or not."""
+	feed_enabled: bool
+	# off by default: no width button, and every page fits the centred column
+	layout_toggle_enabled: bool
 
 
 # --- year in review ---

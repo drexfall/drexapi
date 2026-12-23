@@ -108,6 +108,16 @@ class ManuscriptStore:
 	def get_image(self, image_id: str) -> dict | None:
 		return self._images.get(image_id)
 
+	# --- members' own pictures, kept with the book pictures (only when ImageKit isn't configured) ---
+
+	def put_avatar(self, image_id: str, owner: str, content_type: str, data: bytes) -> None:
+		# One picture per member: the old one goes when a new one comes.
+		self.delete_avatars(owner)
+		self._images.upsert({"id": image_id, "manuscript": f"avatar:{owner}", "content_type": content_type, "data": data})
+
+	def delete_avatars(self, owner: str) -> None:
+		self._images.delete_many({"manuscript": f"avatar:{owner}"})
+
 
 _override: ManuscriptStore | None = None
 

@@ -44,6 +44,17 @@ def _log_egress_ip() -> None:
 
 _log_egress_ip()
 
+
+def _warm_landing_covers() -> None:
+    """Starts downloading the landing page's covers (application/bookd/landing_covers.py) in the
+    background, so the first visitor after a deploy doesn't wait for them. Never blocks startup."""
+    from application.bookd import landing_covers
+
+    landing_covers.warm()
+
+
+_warm_landing_covers()
+
 app = FastAPI(
     title="drexapi",
     version="1.0.0",

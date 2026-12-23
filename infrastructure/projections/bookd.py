@@ -14,6 +14,7 @@ def _fresh(rid: str, sub: str, ts: str) -> dict:
 		"unlocks": {}, "adds": {}, "my_list": [], "created_at": ts, "updated_at": ts,
 		"term": None, "adult_confirmed_at": None, "profile_public": False, "author": None,
 		"deactivated_at": None, "share_reading": None,
+		"subscription_id": None, "subscription_created_at": None, "auto_renew": False,
 	}
 
 
@@ -53,6 +54,12 @@ class BookdReadModel(ProcessApplication):
 	def _plan_set(self, e: Reader.PlanSet, processing_event):
 		tier = v2_plan(e.tier, bool(getattr(e, "family", False)), bool(getattr(e, "duo", False)))
 		self._set_plan(e, tier, getattr(e, "term", "monthly"), e.renews_at)
+
+	@policy.register
+	def _subscription(self, e: Reader.SubscriptionSet, processing_event):
+		self._patch(e, lambda doc: doc.update(
+			subscription_id=e.subscription_id, subscription_created_at=e.created_at, auto_renew=e.auto_renew,
+		))
 
 	@policy.register
 	def _adult(self, e: Reader.AdultConfirmed, processing_event):

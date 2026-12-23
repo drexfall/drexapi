@@ -269,6 +269,14 @@ def author_snippets(
 	return _member_snippets(username, p, offset, limit)
 
 
+@router.get("/features", response_model=ss.Features)
+def features():
+	"""Switches the admins flip for everyone, signed in or not. feedEnabled false: the feed, snippets,
+	comments, reactions and follows answer 403 feed_off, and the app makes the Library home.
+	layoutToggleEnabled true shows the web app's width button; off by default."""
+	return social.features()
+
+
 @router.get("/feed", response_model=ss.Feed, responses={400: _ERR, 403: _ERR})
 def feed(
 	scope: str | None = Query(default=None, pattern="^(following|everyone)$"),
@@ -278,7 +286,7 @@ def feed(
 ):
 	"""Snippets newest first. following: the people you follow, and you; everyone: every snippet you
 	can see, and the only scope signed out. Without a scope: following once you follow someone. A
-	child with the feed off gets 403 parent_off."""
+	child gets 403 parent_off; everyone gets 403 feed_off while the admins have the feed off."""
 	try:
 		return social.feed(p.sub if p else None, scope, before, limit)
 	except _SOCIAL as exc:
@@ -287,8 +295,8 @@ def feed(
 
 @router.post("/me/snippets", response_model=s.Snippet, responses={400: _ERR, 403: _ERR, 429: _ERR})
 def create_snippet(body: s.SnippetIn, p: Principal = Depends(member), app: Bookd = Depends(_app)):
-	"""Post a snippet of up to 512 characters. 30 a day. Refusals (403) carry a reason: suspended,
-	parent_off or age_unconfirmed."""
+	"""Post a snippet of up to 512 characters. 30 a day. Refusals (403) carry a reason: feed_off,
+	suspended, parent_off or age_unconfirmed."""
 	reader = app.ensure(p.sub)
 	try:
 		# A refused post shouldn't use up the day's posts.
@@ -412,7 +420,7 @@ def comments(
 @router.post("/snippets/{sid}/comments", response_model=s.Comment, responses={400: _ERR, 403: _ERR, 404: _ERR, 429: _ERR})
 def add_comment(sid: str, body: s.CommentIn, p: Principal = Depends(member), app: Bookd = Depends(_app)):
 	"""Up to 512 characters. One every 20 seconds; 60 an hour, 10 an hour in a member's first day.
-	Needs what posting needs (403 suspended, parent_off or age_unconfirmed)."""
+	Needs what posting needs (403 feed_off, suspended, parent_off or age_unconfirmed)."""
 	reader = app.ensure(p.sub)
 	rate_limit("comment_burst", f"sub:{p.sub}", 1, 20)
 	rate_limit("comment", f"sub:{p.sub}", 10 if social.is_new_member(reader) else 60, 3600)

@@ -30,6 +30,17 @@ GUEST_CHAPTERS = PREVIEW_CHAPTERS
 # Days a purchase adds. Lifetime has no end.
 TERM_DAYS: dict[Term, int] = {"monthly": 30, "annual": 365}
 
+# Terms sold as Razorpay Subscriptions: charged again each period until the member cancels. Lifetime
+# is one payment.
+RECURRING_TERMS: tuple[Term, ...] = ("monthly", "annual")
+# Razorpay's plan period for each recurring term.
+RAZORPAY_PERIODS: dict[Term, str] = {"monthly": "monthly", "annual": "yearly"}
+# Billing cycles a subscription runs before it completes (Razorpay needs a number): 10 years of
+# either. A member who wants more subscribes again.
+SUBSCRIPTION_CYCLES: dict[Term, int] = {"monthly": 120, "annual": 10}
+# Days an auto-renewing plan keeps running past renews_at while Razorpay retries a failed charge.
+RENEWAL_GRACE_DAYS = 3
+
 # Lending has ended; claimed lends keep working until they expire, and these say how long they ran.
 LEND_DAYS = 14
 LEND_CLAIM_DAYS = 7
@@ -52,7 +63,8 @@ class Tier:
 	sharing: bool
 	# the owner can make members who haven't confirmed 18+ child accounts
 	child_controls: bool
-	# everyone in it must have confirmed they're 18 or over (a Duo)
+	# everyone in it must have confirmed they're 18 or over. No plan sets it now (a Duo is for any two
+	# people); the API still sends it for older builds
 	adults_only: bool
 	# where plans rank: a family member gets the better of their own plan and the family's, and a
 	# Lifetime plan can only move up
@@ -97,8 +109,8 @@ TIERS: dict[TierId, Tier] = {
 	"psychotic": _solo("psychotic", "Psychotic", 24900, 25, 3),
 	"duo": Tier(
 		id="duo", name="Duo", price=34900, currency="INR", adds=35, seats=2, sharing=True, child_controls=False,
-		adults_only=True, rank=4, tagline="35 books a month for 2 adults",
-		perks=("35 books a month between you", "For 2 adults", "Share books with each other", _PREVIEW, _EVERY_FEATURE),
+		adults_only=False, rank=4, tagline="35 books a month for 2 people",
+		perks=("35 books a month between you", "For 2 people", "Share books with each other", _PREVIEW, _EVERY_FEATURE),
 	),
 	"family": Tier(
 		id="family", name="Family", price=49900, currency="INR", adds=50, seats=5, sharing=True, child_controls=True,

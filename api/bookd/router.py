@@ -3,7 +3,8 @@ import logging
 import re
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Request, status
+from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 
@@ -12,6 +13,7 @@ from api.deps import Principal, require_principal
 from api.permissions import BOOKD_ADMIN
 from application.accounts import get_accounts_app
 from application.bookd import discovery, epub_export, goodreads, queries, reviews, studio
+from application.bookd import landing_covers as landing
 from application.bookd import plans as plan_rules
 from application.bookd.queries import chapter_lock
 from application.bookd.visibility import available, country_from, geo_allows, tags_of
@@ -24,6 +26,7 @@ from application.bookd.service import (
     QuotaReached,
     billing,
     get_bookd_app,
+    stop_renewals,
 )
 from domain.bookd.tiers import (
     DUO_SEATS,
@@ -31,13 +34,16 @@ from domain.bookd.tiers import (
     GUEST_CHAPTERS,
     LIFETIME_PAID_MONTHS,
     PREVIEW_CHAPTERS,
+    RECURRING_TERMS,
     SUGGESTED_TIER,
     TIERS,
     YEARLY_PAID_MONTHS,
     add_period,
+    sells,
 )
 from infrastructure.config import Settings, get_settings
-from infrastructure.persistence.bookd import get_catalog_store, get_newsletter_store
+from infrastructure.persistence.bookd import get_catalog_store
+from infrastructure.persistence.bookd_health import database_ok
 from infrastructure.persistence.bookd_ops import get_event_store, get_message_store, reader_uid
 from infrastructure.persistence.bookd_social import get_library_prefs_store
 from infrastructure.ratelimit import RateLimited, limiter
@@ -303,18 +309,6 @@ def plans():
     }
 
 
-# --- newsletter ---
-
-
-@router.post("/newsletter", response_model=s.Ok, responses={400: {"model": s.ApiError}})
-def newsletter(body: s.NewsletterIn, request: Request):
-    """Add an address to the newsletter list. The same answer whether or not it was
-    already on it, so the form can't be used to find out who is."""
-    rate_limit("newsletter", f"ip:{client_ip(request)}", 10, 3600)
-    get_newsletter_store().subscribe(body.email.lower(), body.source)
-    return {"ok": True}
-
-
 # --- catalog ---
 
 
@@ -412,6 +406,97 @@ def catalog_row(
     if row is None:
         raise BookdError(404, "not_found", "There is no such row.")
     return row
+
+
+# --- the landing page's covers ---
+
+_SLUG = r"^[a-z0-9-]{1,120}$"
+_PICTURE = {200: {"content": {"image/webp": {}}}, 304: {}, 404: {"model": s.ApiError}}
+
+
+def _not_ready() -> BookdError:
+    # Not 503: the app reads a 503 as the whole API being down.
+    return BookdError(
+        404, "not_ready", "The covers are on their way. Try again in a few seconds.", headers={"Retry-After": "3"}
+    )
+
+
+@router.get("/landing/covers", response_model=s.LandingCovers, responses={404: {"model": s.ApiError}})
+def landing_covers(response: Response, leave: str | None = Query(default=None, pattern=_SLUG)):
+    """The landing page's pictures of covers (application/bookd/landing_covers.py): where each one is,
+    how its covers are laid out, and the shelf's books. `leave`: the tour's own book, which the strips
+    and the shelf leave out. 404 "not_ready" while the covers download (try again shortly), 404
+    "not_found" with no covers to show."""
+    try:
+        got = landing.manifest(leave)
+    except landing.NotReady:
+        raise _not_ready()
+    except LookupError:
+        raise BookdError(404, "not_found", "There are no covers to show.")
+    # Asked for again on each visit: it names the pictures' versions, and they change.
+    response.headers["Cache-Control"] = "no-cache"
+    return got
+
+
+def _picture(name: str, leave: str | None, v: str | None, if_none_match: str | None) -> Response:
+    try:
+        c = landing.resolve(v)
+    except landing.NotReady:
+        raise _not_ready()
+    except landing.Stale:
+        raise BookdError(404, "stale", "Those covers have changed. Ask for the list again.")
+    except LookupError:
+        raise BookdError(404, "not_found", "There are no covers to show.")
+    leave_ = landing.leave_of(c, leave)
+    etag = f'"{c.version}-{name}-{leave_}"'
+    # A URL carries its version (from /landing/covers), and the picture at one never changes.
+    # Asked for without one, it may change soon.
+    headers = {
+        "ETag": etag,
+        "Cache-Control": "public, max-age=31536000, immutable" if v == c.version else "public, max-age=300",
+    }
+    if if_none_match and etag in {t.strip().removeprefix("W/") for t in if_none_match.split(",")}:
+        return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)
+    return Response(landing.draw(c, name, leave_), media_type="image/webp", headers=headers)
+
+
+@router.get("/landing/wall", response_class=Response, responses=_PICTURE)
+def landing_wall(v: str | None = None, if_none_match: str | None = Header(default=None)):
+    """The wall of covers behind the landing page's closing questions."""
+    return _picture("wall", None, v, if_none_match)
+
+
+@router.get("/landing/shelf", response_class=Response, responses=_PICTURE)
+def landing_shelf(
+    v: str | None = None,
+    leave: str | None = Query(default=None, pattern=_SLUG),
+    if_none_match: str | None = Header(default=None),
+):
+    """The tour's shelf: its covers side by side, the app showing each on its own."""
+    return _picture("shelf", leave, v, if_none_match)
+
+
+@router.get("/landing/strips/{index}", response_class=Response, responses=_PICTURE)
+def landing_strip(
+    index: int = Path(ge=0, lt=landing.STRIPS),
+    v: str | None = None,
+    leave: str | None = Query(default=None, pattern=_SLUG),
+    if_none_match: str | None = Header(default=None),
+):
+    """One of the soft rows of covers above and below the tour's shelf."""
+    return _picture(f"strip-{index}", leave, v, if_none_match)
+
+
+# --- health ---
+
+
+@router.get("/health", include_in_schema=False)
+def bookd_health():
+    """Whether bookd can serve: drexapi answers and bookd's database does too. The app looks here to
+    decide whether to show the maintenance screen (web) or offline mode (phones); drexapi's own
+    /health says only that the process is up."""
+    ok = database_ok()
+    return JSONResponse({"ok": ok}, status_code=200 if ok else 503, headers={"Cache-Control": "no-store"})
 
 
 @router.get("/search", response_model=s.SearchResults)
@@ -592,6 +677,11 @@ def erase_me(p: Principal = Depends(member), app: Bookd = Depends(_app)):
     drexapi profile and Auth0 login stay (DELETE /account/me/delete removes those).
     Store rules (Google Play, Apple) require an in-app way to do this. An author's manuscripts
     and published books go too."""
+    try:
+        # Renewals stop first: nothing is erased while Razorpay could still charge them.
+        stop_renewals(app, p.sub)
+    except PaymentUnavailable:
+        raise _payments_down()
     studio.erase_owner(p.sub)
     app.erase(p.sub)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
@@ -658,6 +748,47 @@ def put_privacy(body: s.PrivacyIn, p: Principal = Depends(member), app: Bookd = 
     rate_limit("privacy", f"sub:{p.sub}", 30, 3600)
     app.ensure(p.sub)
     return _me(p, app.set_share_reading(p.sub, body.share_reading))
+
+
+def _avatar_change(p: Principal, app: Bookd, change) -> dict:
+    """Runs a change to the member's picture and answers with their Me. A family child can't set
+    one: it would show beside their reviews to anyone."""
+    from application.accounts import ProvisioningError
+    from application.bookd import sharing
+
+    rate_limit("avatar", f"sub:{p.sub}", 30, 3600)
+    reader = app.ensure(p.sub)
+    if sharing.member_state(p.sub)["child"]:
+        raise BookdError(403, "forbidden", "Child accounts can't change their picture.", "child")
+    try:
+        change()
+    except studio.StudioInvalid as exc:
+        raise BookdError(400, "invalid_body", str(exc))
+    except ProvisioningError:
+        raise BookdError(409, "no_profile", "Your profile isn't set up yet. Sign out and in again, then try again.")
+    except RuntimeError:
+        raise BookdError(500, "upload_failed", "The picture didn't upload. Try again in a minute.")
+    return _me(p, reader)
+
+
+@router.put(
+    "/me/avatar",
+    response_model=s.Me,
+    responses={400: {"model": s.ApiError}, 403: {"model": s.ApiError}, 409: {"model": s.ApiError}, 429: {"model": s.ApiError}},
+)
+def put_avatar(body: s.AvatarIn, request: Request, p: Principal = Depends(member), app: Bookd = Depends(_app)):
+    """The member's picture: cut to a square, 512 px, shown wherever they appear in bookd."""
+    from application.bookd import avatars
+
+    return _avatar_change(p, app, lambda: avatars.set_avatar(p.sub, body.image, str(request.base_url)))
+
+
+@router.delete("/me/avatar", response_model=s.Me, responses={403: {"model": s.ApiError}, 429: {"model": s.ApiError}})
+def delete_avatar(p: Principal = Depends(member), app: Bookd = Depends(_app)):
+    """Take the member's picture off; their initial shows in its place."""
+    from application.bookd import avatars
+
+    return _avatar_change(p, app, lambda: avatars.remove_avatar(p.sub))
 
 
 @router.post(
@@ -898,17 +1029,17 @@ def _message_fields(body: s.MessageIn) -> dict:
         keys = ("name", "email", "work", "urls", "signature", "good_faith", "accurate")
     elif body.kind == "request":
         need("title")
-        keys = ("title", "author", "note", "name", "email")
+        keys = ("title", "author", "note")
     else:
         need("message")
-        keys = ("topic", "message", "name", "email")
+        keys = ("topic", "message")
     return {k: (v.strip() if isinstance(v, str) else v) for k in keys if (v := getattr(body, k)) not in ("", None)}
 
 
 @router.post(
     "/messages",
     response_model=s.Ok,
-    responses={400: {"model": s.ApiError}, 429: {"model": s.ApiError}},
+    responses={400: {"model": s.ApiError}, 401: {"model": s.ApiError}, 429: {"model": s.ApiError}},
 )
 def send_message(
     body: s.MessageIn,
@@ -916,7 +1047,10 @@ def send_message(
     p: Principal | None = Depends(maybe_member),
 ):
     """A DMCA notice, a request for a book, or feedback. Admins read them in the admin panel.
-    5 an hour from one address."""
+    Requests and feedback need a member, whose account says who sent them; a DMCA notice
+    carries its own name and email. 5 an hour from one address."""
+    if body.kind != "dmca" and p is None:
+        raise BookdError(401, "unauthorized", "Sign in first.")
     fields = _message_fields(body)
     rate_limit("messages", f"ip:{client_ip(request)}", 5, 3600)
     get_message_store().add({
@@ -942,12 +1076,16 @@ def _payments_down() -> BookdError:
 def change_plan(
     body: s.SubscriptionIn, p: Principal = Depends(member), app: Bookd = Depends(_app)
 ):
-    """Change plan. Casual applies at once (checkout null). A paid one, for a month, a year or for
-    life, answers with a Razorpay order for the app's checkout modal; the plan starts at
-    /me/subscription/verify. Buying the plan you're on adds to what's left of it."""
-    if body.v != 2:
+    """Change plan. Casual applies at once (checkout null). Monthly and yearly answer with a Razorpay
+    subscription, Lifetime with an order, for the app's checkout modal; the plan starts at
+    /me/subscription/verify, and a subscription renews it each month or year until cancelled. A
+    subscription to the plan you're on first charges when it ends, so you keep what's left of it."""
+    if body.v is None:
         # A web tab still on the old bundle: its plan ids mean other plans now.
         raise BookdError(409, "plan_refused", "bookd has new plans. Reload the page to see them.", "reload")
+    if body.v == 2 and body.term in RECURRING_TERMS and sells(body.tier, body.term):
+        # A bundle that opens orders only: monthly and yearly plans are subscriptions now.
+        raise BookdError(409, "plan_refused", "Monthly and yearly plans now renew by themselves. Reload the page to see them.", "reload")
     app.ensure(p.sub)
     try:
         reader, checkout = billing.change_tier(app, p.sub, body.tier, body.term)
@@ -968,7 +1106,9 @@ def change_plan(
 def verify_payment(
     body: s.PaymentProofIn, p: Principal = Depends(member), app: Bookd = Depends(_app)
 ):
-    """What Razorpay Checkout's handler returned: checks the signature, then grants the plan."""
+    """What Razorpay Checkout's handler returned, for an order or a subscription: checks the
+    signature, then grants the plan. A subscription Razorpay hasn't activated yet comes back
+    unchanged: its webhook grants the plan moments later."""
     try:
         reader = billing.confirm(
             app,
@@ -976,6 +1116,7 @@ def verify_payment(
             body.razorpay_order_id,
             body.razorpay_payment_id,
             body.razorpay_signature,
+            body.razorpay_subscription_id,
         )
     except PaymentRejected as exc:
         raise BookdError(400, "payment_rejected", str(exc))
@@ -984,3 +1125,39 @@ def verify_payment(
     except PaymentUnavailable:
         raise _payments_down()
     return _me(p, reader)
+
+
+@router.delete(
+    "/me/subscription",
+    response_model=s.Me,
+    responses={409: {"model": s.ApiError}, 500: {"model": s.ApiError}},
+)
+def cancel_subscription(p: Principal = Depends(member), app: Bookd = Depends(_app)):
+    """Stop the member's plan renewing. It runs until renews_at, then moves to Casual. 409
+    not_renewing when nothing renews it. Choosing the plan again subscribes again."""
+    try:
+        reader = billing.cancel(app, p.sub)
+    except PaymentUnavailable:
+        raise _payments_down()
+    except PlanRefused as exc:
+        raise BookdError(409, "plan_refused", str(exc), exc.reason)
+    return _me(p, reader)
+
+
+@router.post("/razorpay/webhook", include_in_schema=False)
+async def razorpay_webhook(
+    request: Request,
+    x_razorpay_signature: str = Header(default=""),
+    app: Bookd = Depends(_app),
+):
+    """Razorpay's webhooks: subscription renewals, failed charges and cancellations, and order.paid
+    for Lifetime. Signed with RAZORPAY_WEBHOOK_SECRET; Razorpay retries anything but a 2xx."""
+    body = await request.body()
+    try:
+        await run_in_threadpool(billing.webhook, app, body, x_razorpay_signature)
+    except PaymentRejected:
+        raise BookdError(400, "bad_signature", "That webhook isn't signed by Razorpay.")
+    except PaymentUnavailable:
+        log.exception("Razorpay webhook not applied")
+        raise _payments_down()
+    return {"ok": True}

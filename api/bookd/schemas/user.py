@@ -30,8 +30,10 @@ class User(CamelModel):
 	duo: bool = False
 	# the term of what they bought: monthly, annual or lifetime; null on Casual
 	term: Term | None = None
-	# when their own plan ends; null on Casual and Lifetime. Nothing renews by itself.
+	# when their own plan ends, or renews when auto_renew; null on Casual and Lifetime
 	renews_at: str | None
+	# a Razorpay Subscription charges again at renews_at (DELETE /me/subscription stops it)
+	auto_renew: bool = False
 	expired: bool = False
 	# `tier` comes from a family they belong to
 	via_family: bool = False

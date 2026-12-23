@@ -58,6 +58,13 @@ class Reader(Aggregate):
 		self.deactivated_at: str | None = None
 		# share "is reading" snippets with followers; None until the member is asked
 		self.share_reading: bool | None = None
+		# The Razorpay Subscription that renews the plan: its id, and created_at (unix seconds, so a
+		# late webhook for an older one can't take over). None when the plan was bought outright.
+		self.subscription_id: str | None = None
+		self.subscription_created_at: int | None = None
+		# Razorpay will charge again at renews_at. False once cancelled, halted or completed: the plan
+		# then runs until renews_at and lapses.
+		self.auto_renew = False
 
 	# --- plan ---
 
@@ -102,6 +109,21 @@ class Reader(Aggregate):
 		self._take_plan(v2_plan(tier, family, duo))
 		self.renews_at = renews_at
 		self.term = term
+
+	def set_subscription(self, subscription_id: str | None, created_at: int | None, auto_renew: bool) -> None:
+		"""The Razorpay Subscription behind the plan, and whether it will charge again. Setting what's
+		there already records nothing."""
+		if (self.subscription_id, self.subscription_created_at, self.auto_renew) == (
+			subscription_id, created_at, auto_renew,
+		):
+			return
+		self._subscription_set(subscription_id=subscription_id, created_at=created_at, auto_renew=auto_renew)
+
+	@event("SubscriptionSet")
+	def _subscription_set(self, subscription_id: str | None, created_at: int | None, auto_renew: bool) -> None:
+		self.subscription_id = subscription_id
+		self.subscription_created_at = created_at
+		self.auto_renew = auto_renew
 
 	# --- old monthly unlocks (nothing writes them now; kept so old events replay) ---
 

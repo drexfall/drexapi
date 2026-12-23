@@ -160,9 +160,25 @@ def is_child(sub: str) -> bool:
 	return child_controls(sub) is not None
 
 
-def _check_feed(sub: str) -> None:
-	"""Child accounts have no feed: no reading it, reacting or following."""
-	if child_controls(sub) is not None:
+def feed_enabled() -> bool:
+	"""The admins' switch for the whole feed (PUT /admin/settings). Off, nobody reads the feed,
+	snippets or comments, posts, reacts or follows; nothing is deleted, and switching it back on
+	brings it all back."""
+	return bool(get_flag_store().get("feed_enabled", True))
+
+
+def layout_toggle_enabled() -> bool:
+	"""The admins' switch for the web app's width button, which lets a member widen pages past the
+	centred column (PUT /admin/settings). Off, the default: no button, and every page fits the column."""
+	return bool(get_flag_store().get("layout_toggle_enabled", False))
+
+
+def _check_feed(sub: str | None) -> None:
+	"""No feed for anyone, signed in or not, while the admins have it switched off (feed_off). Child
+	accounts have no feed either: no reading it, reacting or following (parent_off)."""
+	if not feed_enabled():
+		raise SocialForbidden("feed_off", "The feed is switched off for now.")
+	if sub is not None and child_controls(sub) is not None:
 		raise SocialForbidden("parent_off", "The feed isn't part of child accounts.")
 
 
@@ -223,9 +239,12 @@ def can_see(viewer: str | None, author: str) -> bool:
 
 
 def can_post(sub: str, reader: dict) -> None:
-	"""Raises SocialForbidden unless the member may post and comment. Reasons: suspended
-	(suspended or deactivated), parent_off (a child: children have no feed), age_unconfirmed
-	(not a child and no confirmed 18+; the app asks for a birth date, then POST /me/age)."""
+	"""Raises SocialForbidden unless the member may post and comment. Reasons: feed_off (the admins
+	switched the feed off for everyone), suspended (suspended or deactivated), parent_off (a child:
+	children have no feed), age_unconfirmed (not a child and no confirmed 18+; the app asks for a
+	birth date, then POST /me/age)."""
+	if not feed_enabled():
+		raise SocialForbidden("feed_off", "The feed is switched off for now.")
 	if reader.get("deactivated_at") or is_suspended(sub):
 		raise SocialForbidden("suspended", "You can't post or comment right now.")
 	if child_controls(sub) is not None:
@@ -582,17 +601,16 @@ def delete_snippet(author: str, sid: str) -> None:
 
 
 def snippet(sid: str, viewer: str | None) -> dict:
-	if viewer:
-		# A shared link is still the feed: children only have the Library.
-		_check_feed(viewer)
+	# A shared link is still the feed: closed while it's switched off, and children only have the Library.
+	_check_feed(viewer)
 	d = _visible_snippet(sid, viewer)
 	return _snippet_docs([d], viewer)[0]
 
 
 def member_snippets(username: str, viewer: str | None, offset: int, limit: int) -> dict:
-	"""A member's snippets, newest first, for viewers who can see them. Not for children."""
-	if viewer:
-		_check_feed(viewer)
+	"""A member's snippets, newest first, for viewers who can see them. Not for children, nor while
+	the feed is switched off."""
+	_check_feed(viewer)
 	sub, _ = member_reader(username)
 	if not can_see(viewer, sub):
 		raise SocialNotFound("No member goes by that name.")
@@ -651,16 +669,16 @@ def reading_started(sub: str, reader: dict, slug: str) -> None:
 def feed(viewer: str | None, scope: str | None, before: str | None, limit: int) -> dict:
 	"""Snippets newest first. following: the people the viewer follows, and the viewer; everyone:
 	every snippet they can see. Without a scope it's following when they follow someone. Signed out
-	it's always everyone. Page with `before` (the last snippet's created_at)."""
+	it's always everyone. Page with `before` (the last snippet's created_at). Refused while the
+	admins have the feed switched off (feed_off), and to children (parent_off)."""
 	if scope is not None and scope not in FEED_SCOPES:
 		raise SocialInvalid("Pick following or everyone.")
+	_check_feed(viewer)
 	follows = get_follow_store()
 	if viewer is None:
 		scope = "everyone"
-	else:
-		_check_feed(viewer)
-		if scope is None:
-			scope = "following" if follows.count_following(viewer) else "everyone"
+	elif scope is None:
+		scope = "following" if follows.count_following(viewer) else "everyone"
 	sight = _Sight(viewer)
 	store = get_snippet_store()
 	if scope == "following":
@@ -733,8 +751,9 @@ def liked_books(sub: str, offset: int, limit: int) -> dict:
 
 def liked_snippets(sub: str, offset: int, limit: int) -> dict:
 	"""The member's liked snippets, newest like first. Removed or hidden ones, and those by people
-	they can't see now, are left out. A child has none to show: the feed isn't theirs."""
-	if is_child(sub):
+	they can't see now, are left out. None while the feed is switched off, and a child has none to
+	show: the feed isn't theirs."""
+	if not feed_enabled() or is_child(sub):
 		return {"snippets": [], "next_offset": None}
 	rows = get_like_store().by_sub(sub, "snippet", offset, limit + 1)
 	found = get_snippet_store().get_many([r["target"] for r in rows[:limit]])
@@ -771,9 +790,9 @@ def _comment_doc(c: dict, viewer: str | None, snippet_author: str) -> dict:
 
 
 def comments(sid: str, viewer: str | None, offset: int, limit: int) -> dict:
-	"""Oldest first, leaving out comments by people the viewer can't see. Not for children."""
-	if viewer:
-		_check_feed(viewer)
+	"""Oldest first, leaving out comments by people the viewer can't see. Not for children, nor
+	while the feed is switched off."""
+	_check_feed(viewer)
 	sight = _Sight(viewer)
 	d = _visible_snippet(sid, viewer, sight)
 	rows = get_comment_store().for_snippet(sid, offset, limit + 1, sight.hidden())
@@ -942,13 +961,30 @@ def suspend(username: str, on: bool) -> dict:
 
 
 def settings() -> dict:
-	return {"comments_enabled": comments_enabled()}
+	return {
+		"feed_enabled": feed_enabled(),
+		"comments_enabled": comments_enabled(),
+		"layout_toggle_enabled": layout_toggle_enabled(),
+	}
 
 
-def set_settings(comments_on: bool | None) -> dict:
+def set_settings(
+	*, feed_on: bool | None = None, comments_on: bool | None = None, layout_toggle_on: bool | None = None
+) -> dict:
+	"""Flip the admins' switches; None leaves one as it is. Each takes effect at once."""
+	flags = get_flag_store()
+	if feed_on is not None:
+		flags.set("feed_enabled", bool(feed_on))
 	if comments_on is not None:
-		get_flag_store().set("comments_enabled", bool(comments_on))
+		flags.set("comments_enabled", bool(comments_on))
+	if layout_toggle_on is not None:
+		flags.set("layout_toggle_enabled", bool(layout_toggle_on))
 	return settings()
+
+
+def features() -> dict:
+	"""The switches the app needs for everyone, signed in or not (GET /features)."""
+	return {"feed_enabled": feed_enabled(), "layout_toggle_enabled": layout_toggle_enabled()}
 
 
 def is_new_member(reader: dict, hours: int = 24) -> bool:

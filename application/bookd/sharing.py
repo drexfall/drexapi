@@ -1,7 +1,9 @@
 """Families, and what's left of lending.
 
-Families: a member whose plan is a Duo (DUO_SEATS adults) or a Family (FAMILY_SEATS people) owns a
-group and shares an invite code. The group stands while the owner's stored plan is a Duo or Family,
+Families: a member whose plan is a Duo (DUO_SEATS people) or a Family (FAMILY_SEATS people) owns a
+group and shares an invite code. A person is in one Duo or Family at a time, their own or someone
+else's: to join another they leave the one they're in, and an owner first moves to a plan for one
+person. The group stands while the owner's stored plan is a Duo or Family,
 lapsed or not, and gives its members the plan only while that plan runs (plans.group_active). Each
 member keeps their own account, Library and progress; the plan's books a month are for everyone in
 it together (plans.effective). A member joins a group at most once in FAMILY_REJOIN_DAYS, except to
@@ -125,19 +127,36 @@ def _kind(owner_doc: dict | None) -> str:
 	return "duo" if duo_of(owner_doc) else "family"
 
 
-def why_not_group(owner: str, seats: int, adults_only: bool) -> tuple[str, str] | None:
+def _group_name(owner: str) -> str:
+	"""Duo or Family, for the group `owner` holds."""
+	return "Duo" if duo_of(get_reader_store().get_by_sub(owner)) else "Family"
+
+
+def other_group(sub: str) -> str | None:
+	"""Duo or Family when `sub` is a member of someone else's group, else None. A person is in one
+	at a time, so they leave it before they buy their own."""
+	m = get_family_store().membership(sub)
+	if m and m.get("family") and m["family"] != sub:
+		return _group_name(m["family"])
+	return None
+
+
+def why_not_group(owner: str, seats: int, adults_only: bool, child_controls: bool = True) -> tuple[str, str] | None:
 	"""(reason, message) when the owner's current members don't fit a family-type plan with
-	`seats` places (adults only for a Duo), else None. Checked before an owner switches plans."""
+	`seats` places, adults only when the plan says so and no child accounts without child controls
+	(a Duo), else None. Checked before an owner switches plans."""
 	members = get_family_store().members(owner)
 	if len(members) + 1 > seats:
 		return (
 			"too_many_members",
 			f"{len(members) + 1} people share your plan now, and this one holds {seats}. Remove members first.",
 		)
+	if not child_controls and any(controls_of(m) is not None for m in members):
+		return ("duo_child", "Only a Family has child accounts. Turn off Child account for your members first.")
 	if adults_only:
 		readers = get_reader_store().get_many_by_sub([m["sub"] for m in members])
 		if any(controls_of(m) is not None or not (readers.get(m["sub"]) or {}).get("adult_confirmed_at") for m in members):
-			return ("duo_adults", "A Duo is for two adults: everyone in it must have confirmed they're 18 or over.")
+			return ("duo_adults", "This plan is for adults: everyone in it must have confirmed they're 18 or over.")
 	return None
 
 
@@ -233,15 +252,21 @@ def join(sub: str, reader: dict, code: str) -> dict:
 	if not plans.group_active(owner_doc):
 		raise SharingRefused("family_inactive", "That family isn't open right now.", 409)
 	duo = duo_of(owner_doc)
-	if TIERS[plan_of(owner_doc)[0]].adults_only and not reader.get("adult_confirmed_at"):
-		raise SharingRefused("adult_only", "A Duo is for two adults. Confirm you're 18 or over first.", 409)
-	if _is_payer(reader) and store.count_members(sub) > 0:
-		raise SharingRefused("owner_elsewhere", "You own a family yourself: remove its members first.", 409)
+	t = TIERS[plan_of(owner_doc)[0]]
+	if t.adults_only and not reader.get("adult_confirmed_at"):
+		raise SharingRefused("adult_only", f"A {t.name} is for adults. Confirm you're 18 or over first.", 409)
+	if _is_payer(reader):
+		# One Duo or Family at a time, and an owner is in their own, lapsed or not, members or none.
+		mine = TIERS[plan_of(reader)[0]].name
+		first = "remove its members and move" if store.count_members(sub) > 0 else "move"
+		raise SharingRefused(
+			"owner_elsewhere", f"You're in your own {mine}. To join another, {first} to a plan for one person first.", 409
+		)
 	m = store.membership(sub)
 	if m and m.get("family") == owner:
 		return family(sub, reader)
 	if m and m.get("family"):
-		raise SharingRefused("in_family", "Leave your current family first.", 409)
+		raise SharingRefused("in_family", f"You're already in a {_group_name(m['family'])}. Leave it before you join another.", 409)
 	if m and m.get("last_joined_at") and m.get("last_family") != owner:
 		next_join = datetime.fromisoformat(m["last_joined_at"]) + timedelta(days=FAMILY_REJOIN_DAYS)
 		if next_join > _now():
@@ -292,7 +317,7 @@ def update_member(
 	"""PATCH /me/family/members/{mid}: mark or unmark a child, and set whether a child's adds wait
 	for approval. Children have no feed, so feed and post can't be turned on. Marking someone a child
 	starts approval on, ends all their follows and hides what they posted. Only a Family has child
-	accounts: a Duo is for two adults."""
+	accounts."""
 	if mid == member_id(owner):
 		raise SharingRefused("own_row", "You can't change these for yourself.", 400)
 	hit = _find_member(owner, reader, mid)
@@ -303,7 +328,7 @@ def update_member(
 		raise SharingRefused("child_no_feed", "Child accounts don't get the feed.", 409)
 	if child is True and controls is None:
 		if not TIERS[plan_of(reader)[0]].child_controls:
-			raise SharingRefused("duo", "A Duo is for two adults, so it has no child accounts.", 409)
+			raise SharingRefused("duo", "Only a Family has child accounts.", 409)
 		if (get_reader_store().get_by_sub(sub) or {}).get("adult_confirmed_at"):
 			raise SharingRefused(
 				"adult", "Only someone who hasn't confirmed they're 18 or over can be a child account.", 409

@@ -112,5 +112,12 @@ def get_social_settings():
 
 @router.put("/settings", response_model=s.SocialSettings)
 def put_social_settings(body: s.SocialSettingsIn):
-    """commentsEnabled false pauses new comments everywhere, at once."""
-    return social.set_settings(body.comments_enabled)
+    """feedEnabled false switches the feed off for everyone, at once: no feed, snippets, comments,
+    reactions or follows (403 feed_off), and the app makes the Library home. Nothing is deleted.
+    commentsEnabled false pauses new comments everywhere, at once. layoutToggleEnabled true shows the web
+    app's width button (off by default: every page fits the centred column). A field left out stays as it is."""
+    return social.set_settings(
+        feed_on=body.feed_enabled,
+        comments_on=body.comments_enabled,
+        layout_toggle_on=body.layout_toggle_enabled,
+    )

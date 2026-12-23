@@ -9,6 +9,7 @@ from api.bookd.schemas.admin import (
 )
 from api.bookd.schemas.age_in import AgeIn
 from api.bookd.schemas.api_error import ApiError
+from api.bookd.schemas.avatar_in import AvatarIn
 from api.bookd.schemas.book_card import BookCard
 from api.bookd.schemas.book_detail import BookDetail
 from api.bookd.schemas.book_reviews import BookReviews
@@ -28,6 +29,7 @@ from api.bookd.schemas.goodreads import (
 	GoodreadsUnmatched,
 )
 from api.bookd.schemas.hero import Hero
+from api.bookd.schemas.landing import LandingCovers, LandingShelf, LandingStrips, LandingWall
 from api.bookd.schemas.library import LibraryGenre, LibraryLanguage, LibraryOptions, LibraryPrefs, LibraryPrefsIn
 from api.bookd.schemas.list_state import ListState
 from api.bookd.schemas.me import Me
@@ -36,7 +38,6 @@ from api.bookd.schemas.messages import Message, MessageIn, Messages, MessageStat
 from api.bookd.schemas.my_reviews import MyReview, MyReviews
 from api.bookd.schemas.narration import Narration
 from api.bookd.schemas.narration_track import NarrationTrack
-from api.bookd.schemas.newsletter_in import NewsletterIn
 from api.bookd.schemas.ok import Ok
 from api.bookd.schemas.payment_proof_in import PaymentProofIn
 from api.bookd.schemas.plan import Plan, PlanOffer, Plans
@@ -123,6 +124,10 @@ __all__ = [
 	"GoodreadsUnmatched",
 	"Hero",
 	"Lend",
+	"LandingCovers",
+	"LandingShelf",
+	"LandingStrips",
+	"LandingWall",
 	"LibraryGenre",
 	"LibraryLanguage",
 	"LibraryOptions",
@@ -141,7 +146,6 @@ __all__ = [
 	"MyReviews",
 	"Narration",
 	"NarrationTrack",
-	"NewsletterIn",
 	"Ok",
 	"OwnAuthor",
 	"PaymentProofIn",
@@ -151,6 +155,7 @@ __all__ = [
 	"PlanOffer",
 	"Plans",
 	"PrivacyIn",
+	"AvatarIn",
 	"ProfileIn",
 	"Progress",
 	"ProgressIn",

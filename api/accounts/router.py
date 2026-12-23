@@ -58,6 +58,14 @@ def _password_reset(principal: Principal = Depends(require_principal)):
 
 
 def _delete_me(principal: Principal = Depends(require_principal)):
+	from application.bookd.service import PaymentUnavailable, get_bookd_app, stop_renewals
+
+	# Before the login goes: an account that can't stop its bookd renewals isn't deleted.
+	try:
+		stop_renewals(get_bookd_app(), principal.sub)
+	except PaymentUnavailable:
+		log.exception("couldn't stop bookd renewals for %s", principal.sub)
+		raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Could not delete the account. Try again later.")
 	try:
 		delete_user(principal.sub)
 	except Auth0MgmtError:
@@ -65,8 +73,6 @@ def _delete_me(principal: Principal = Depends(require_principal)):
 		raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Could not delete the account. Try again later.")
 	get_accounts_app().delete(principal.sub)
 	# products keyed by sub forget the member too
-	from application.bookd.service import get_bookd_app
-
 	get_bookd_app().erase(principal.sub)
 	get_audit_store().append({
 		"action": "user.deleted", "actor": None, "target_type": "user",

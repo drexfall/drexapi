@@ -11,7 +11,7 @@ class MessageIn(CamelModel):
 	"""POST /messages. Which fields are needed depends on `kind`:
 	dmca: name, email, work, urls, signature, and both statements true;
 	request: title (author, note optional); feedback: message (topic optional).
-	An email is optional for requests and feedback: give one to get an answer."""
+	Requests and feedback come from signed-in members, so they carry no name or email."""
 	kind: MessageKind
 	name: str = Field(default="", max_length=200)
 	email: str = Field(default="", max_length=254)

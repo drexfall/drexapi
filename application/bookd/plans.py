@@ -2,9 +2,10 @@
 
 A member's stored plan is what they last set or bought: a tier, which may be a Duo or a Family. What
 they get is the better of:
-- their own plan, while it lasts: a paid plan ends at `renews_at` (nothing renews by itself); Casual
-  and Lifetime never end. A lapsed plan falls back to Casual. A lapsed Duo or Family keeps its members
-  and child accounts, but gives them nothing until the owner buys it again;
+- their own plan, while it lasts: a paid plan ends at `renews_at`, which each charge of its Razorpay
+  Subscription moves on (service.apply_subscription); Casual and Lifetime never end. A lapsed plan
+  falls back to Casual. A lapsed Duo or Family keeps its members and child accounts, but gives them
+  nothing until the owner buys it again;
 - the owner's plan, while they belong to a Duo or Family whose owner's plan still runs.
 
 Plans differ in books a month. A Duo's or Family's books are for everyone in it together: each book
@@ -13,9 +14,19 @@ may add goes through `effective`; callers in one request work it out once and pa
 """
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
-from domain.bookd.tiers import FREE_TIER, SOLD_TERMS, TERM_DAYS, TIERS, TierId, add_period, plan_of, sells
+from domain.bookd.tiers import (
+	FREE_TIER,
+	RENEWAL_GRACE_DAYS,
+	SOLD_TERMS,
+	TERM_DAYS,
+	TIERS,
+	TierId,
+	add_period,
+	plan_of,
+	sells,
+)
 from infrastructure.persistence.bookd import get_reader_store
 from infrastructure.persistence.bookd_social import get_family_store
 
@@ -58,13 +69,18 @@ class Effective:
 
 
 def own_active(reader: dict, now: str | None = None) -> bool:
-	"""Whether the member's own plan still runs."""
+	"""Whether the member's own plan still runs. A plan a Razorpay Subscription renews keeps running
+	RENEWAL_GRACE_DAYS past renews_at, while the charge goes through or is retried."""
 	tier, _ = plan_of(reader)
 	if tier == FREE_TIER or reader.get("term") == "lifetime":
 		return True
 	renews = reader.get("renews_at")
 	# A paid plan with no end is Lifetime from before terms were stored.
-	return renews is None or renews > (now or _now_iso())
+	if renews is None:
+		return True
+	if reader.get("auto_renew"):
+		renews = (datetime.fromisoformat(renews) + timedelta(days=RENEWAL_GRACE_DAYS)).isoformat()
+	return renews > (now or _now_iso())
 
 
 def group_active(owner: dict | None, now: str | None = None) -> bool:

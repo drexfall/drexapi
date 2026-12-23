@@ -607,43 +607,14 @@ class MongoReviewStore:
 		self._coll.delete_many({"sub": sub})
 
 
-# --- newsletter ---
-
-
-class InMemoryNewsletterStore:
-	def __init__(self) -> None:
-		self._docs: dict[str, dict] = {}
-
-	def subscribe(self, email: str, source: str) -> None:
-		self._docs.setdefault(email, {"email": email, "source": source, "created_at": _now()})
-
-
-class MongoNewsletterStore:
-	"""One document per address, keyed by it: subscribing twice changes nothing."""
-
-	def __init__(self, settings: Settings) -> None:
-		self._coll = _mongo_db(settings.mongo_uri, settings.mongo_db)["bookd_newsletter"]
-
-	def subscribe(self, email: str, source: str) -> None:
-		self._coll.update_one(
-			{"_id": email},
-			{"$setOnInsert": {"email": email, "source": source, "created_at": _now()}},
-			upsert=True,
-		)
-
-
-@lru_cache
-def get_newsletter_store() -> InMemoryNewsletterStore | MongoNewsletterStore:
-	s = get_settings()
-	return MongoNewsletterStore(s) if s.mongo_uri else InMemoryNewsletterStore()
-
-
 # --- payments ---
 
 
 class PaymentStore:
-	"""`bookd_payments`: each Razorpay order that granted a plan, keyed by order id. confirm() records
-	the order before it grants anything, so the same payment proof can't extend a plan twice."""
+	"""`bookd_payments`: each Razorpay order that granted a plan, keyed by order id, and each
+	subscription charge, keyed by payment id. confirm() records an order before it grants anything,
+	so the same payment proof can't extend a plan twice. Subscription charges are a record only:
+	their renews_at comes from Razorpay, so applying one twice changes nothing."""
 
 	def __init__(self) -> None:
 		# The social collection layer, used as is: it runs the same on Mongo and in memory. This
@@ -678,6 +649,35 @@ class PaymentStore:
 @lru_cache
 def get_payment_store() -> PaymentStore:
 	return PaymentStore()
+
+
+class RazorpayPlanStore:
+	"""`bookd_razorpay_plans`: the Razorpay Plan made for each (key id, tier, term, price), so
+	subscriptions reuse one. A new price, or switching between test and live keys, makes a new one."""
+
+	def __init__(self) -> None:
+		from infrastructure.persistence.bookd_social import _coll
+
+		self._c = _coll("bookd_razorpay_plans", [])
+
+	@staticmethod
+	def key(key_id: str, tier: str, term: str, amount: int, currency: str) -> str:
+		return f"{key_id}|{tier}|{term}|{amount}|{currency}"
+
+	def get(self, key: str) -> str | None:
+		return (self._c.get(key) or {}).get("plan_id")
+
+	def put(self, key: str, plan_id: str) -> str:
+		"""Keeps the first plan id stored for `key` and returns it: two requests racing make two
+		Razorpay plans, and both subscribe to the same one from then on."""
+		if self._c.insert_new({"id": key, "plan_id": plan_id, "created_at": _now()}):
+			return plan_id
+		return self.get(key) or plan_id
+
+
+@lru_cache
+def get_razorpay_plan_store() -> RazorpayPlanStore:
+	return RazorpayPlanStore()
 
 
 # --- selection ---

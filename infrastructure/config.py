@@ -89,6 +89,11 @@ class Settings(BaseSettings):
         default="",
         validation_alias=AliasChoices("RAZORPAY_KEY_SECRET", "RAZORPAY_SECRET"),
     )
+    # Signs Razorpay's webhooks (Dashboard, Webhooks): subscription renewals, failures and
+    # cancellations arrive only that way. Unset, POST /bookd/razorpay/webhook refuses everything.
+    razorpay_webhook_secret: str = Field(
+        default="", validation_alias=AliasChoices("RAZORPAY_WEBHOOK_SECRET")
+    )
 
     # --- bookd ---
     # Browser origins allowed to call /bookd (comma-separated; * for any; `private` for localhost

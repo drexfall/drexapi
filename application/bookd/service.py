@@ -1,3 +1,8 @@
+import hashlib
+import hmac
+import json
+import logging
+import time
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from typing import Callable, Protocol, TypeVar
@@ -13,7 +18,10 @@ from domain.bookd.aggregate import AdultRequired, QuotaReached, Reader
 from domain.bookd.tiers import (
     FREE_TIER,
     LEGACY_V1,
+    RAZORPAY_PERIODS,
+    RECURRING_TERMS,
     SOLD_TERMS,
+    SUBSCRIPTION_CYCLES,
     TERM_DAYS,
     TERMS,
     TIERS,
@@ -27,6 +35,7 @@ from infrastructure.config import get_settings
 from infrastructure.persistence.bookd import (
     get_payment_store,
     get_progress_store,
+    get_razorpay_plan_store,
     get_reader_store,
     get_review_store,
 )
@@ -53,6 +62,7 @@ __all__ = [
 
 T = TypeVar("T")
 
+log = logging.getLogger(__name__)
 
 
 class PlanRefused(Exception):
@@ -121,6 +131,9 @@ class Bookd(Application):
         def grant(r: Reader) -> None:
             if term == "lifetime":
                 r.set_plan(tier, None, "lifetime")
+                # Nothing renews a plan for life. grant_order cancels the subscription at Razorpay.
+                if r.auto_renew:
+                    r.set_subscription(r.subscription_id, r.subscription_created_at, False)
                 return
             now = _now()
             start = now
@@ -131,6 +144,27 @@ class Bookd(Application):
             r.set_plan(tier, (start + timedelta(days=TERM_DAYS[term])).isoformat(), term)
 
         self._retry(sub, grant)
+        return get_reader_store().get_by_sub(sub)
+
+    def renew_plan(
+        self, sub: str, tier: str, term: str, renews_at: str, subscription_id: str, created_at: int
+    ) -> dict:
+        """A charge of the member's Razorpay Subscription went through: the plan runs until
+        `renews_at`, the end of the period Razorpay charged for, and renews then."""
+
+        def grant(r: Reader) -> None:
+            r.set_plan(tier, renews_at, term)
+            r.set_subscription(subscription_id, created_at, True)
+
+        self._retry(sub, grant)
+        return get_reader_store().get_by_sub(sub)
+
+    def set_subscription(
+        self, sub: str, subscription_id: str | None, created_at: int | None, auto_renew: bool
+    ) -> dict:
+        """Which Razorpay Subscription renews the plan, and whether it will charge again. The plan
+        itself doesn't change."""
+        self._retry(sub, lambda r: r.set_subscription(subscription_id, created_at, auto_renew))
         return get_reader_store().get_by_sub(sub)
 
     # --- age, public profile, author mode, reading status ---
@@ -328,6 +362,8 @@ class Bookd(Application):
         # Imported here: social imports queries, which imports plans.
         from application.bookd import social
 
+        # First, so a member whose renewals can't be stopped keeps their data and can try again.
+        stop_renewals(self, sub)
         get_progress_store().delete_all(sub)
         get_review_store().delete_all(sub)
         get_event_store().delete_uid(reader_uid(sub))
@@ -371,14 +407,34 @@ LEGACY_ORDER_SECONDS = 2 * 3600
 class BillingProvider(Protocol):
     def change_tier(self, app: Bookd, sub: str, tier: str, term: str = "monthly") -> tuple[dict, dict | None]:
         """Returns the member's read doc and what the app's checkout modal needs (None when
-        no payment step: the plan changed at once). Raises PlanRefused."""
+        no payment step: the plan changed at once). Monthly and yearly plans are subscriptions;
+        Lifetime is one order. Raises PlanRefused."""
         ...
 
     def confirm(
-        self, app: Bookd, sub: str, order_id: str, payment_id: str, signature: str
+        self,
+        app: Bookd,
+        sub: str,
+        order_id: str | None,
+        payment_id: str,
+        signature: str,
+        subscription_id: str | None = None,
     ) -> dict:
-        """Checks what the checkout modal handed back and grants the plan the order was for.
-        Returns the member's read doc. Raises PaymentRejected and OrderRefused."""
+        """Checks what the checkout modal handed back (for an order or a subscription) and grants
+        the plan it was for. Returns the member's read doc. Raises PaymentRejected and OrderRefused."""
+        ...
+
+    def cancel(self, app: Bookd, sub: str) -> dict:
+        """Stops the member's plan renewing; it runs until renews_at. Returns the member's read doc.
+        Raises PlanRefused when nothing renews."""
+        ...
+
+    def stop(self, subscription_id: str, at_cycle_end: bool = True) -> None:
+        """Stops a subscription charging again. Raises PaymentUnavailable."""
+        ...
+
+    def webhook(self, app: Bookd, body: bytes, signature: str) -> None:
+        """Applies a signed Razorpay webhook. Raises PaymentRejected for a bad signature."""
         ...
 
 
@@ -388,8 +444,15 @@ def check_change(app: Bookd, sub: str, tier: str, term: str = "monthly") -> dict
     t = TIERS[tier]  # type: ignore[index]
     reader = app.ensure(sub)
     if t.adults_only and not reader.get("adult_confirmed_at"):
-        raise PlanRefused("age_unconfirmed", f"A {t.name} is for two adults. Confirm you're 18 or over first.")
+        raise PlanRefused("age_unconfirmed", f"A {t.name} is for adults. Confirm you're 18 or over first.")
     own, own_group = plan_of(reader)
+    if t.group and not own_group:
+        # One Duo or Family at a time: someone in another's leaves it before buying their own.
+        from application.bookd import sharing
+
+        theirs = sharing.other_group(sub)
+        if theirs:
+            raise PlanRefused("in_family", f"You're in someone else's {theirs}. Leave it before you buy a {t.name}.")
     if reader.get("term") == "lifetime":
         # Lifetime only moves up, for life: anything shorter would lapse into Casual.
         if term != "lifetime" or t.rank <= TIERS[own].rank:
@@ -409,7 +472,7 @@ def check_change(app: Bookd, sub: str, tier: str, term: str = "monthly") -> dict
     if own_group and t.group and tier != own:
         from application.bookd import sharing
 
-        why = sharing.why_not_group(sub, t.seats, adults_only=t.adults_only)
+        why = sharing.why_not_group(sub, t.seats, adults_only=t.adults_only, child_controls=t.child_controls)
         if why:
             raise PlanRefused(*why)
     if t.price == 0 and own != FREE_TIER and plans.own_active(reader) and reader.get("term") != "lifetime":
@@ -459,22 +522,149 @@ def grant_order(app: Bookd, sub: str, order_id: str, payment_id: str, grant: dic
     """Record the order, then grant it. Returns the member's read doc. The same member confirming an
     order recorded already gets their doc as it is (their first answer may have been lost); anyone
     else gets OrderRefused. A plan for one person bought while people joined the owner's group
-    during checkout is still granted: that group stops giving them anything until it's bought again."""
+    during checkout is still granted: that group stops giving them anything until it's bought again.
+    Lifetime cancels the subscription that renewed the plan before."""
     store = get_payment_store()
     if not store.record(order_id, sub, payment_id, grant):
         if (store.get(order_id) or {}).get("sub") == sub:
             return app.ensure(sub)
         raise OrderRefused("order_used", "That order was used already.")
+    before = app.ensure(sub)
     try:
-        return app.buy_plan(sub, grant["tier"], grant["term"])
+        doc = app.buy_plan(sub, grant["tier"], grant["term"])
     except Exception:
         store.forget(order_id)
         raise
+    if grant["term"] == "lifetime" and before.get("auto_renew") and before.get("subscription_id"):
+        _stop_quietly(before["subscription_id"])
+    return doc
+
+
+# --- subscriptions (monthly and yearly plans) ---
+
+# Subscription statuses that never charge again.
+ENDED = ("cancelled", "completed", "expired")
+# A subscription that starts when the member's plan ends needs that to be this far off: Razorpay
+# refuses a start_at in the past, and checkout takes a while.
+MIN_START_AHEAD = timedelta(minutes=30)
+# Just after checkout, Razorpay may not have moved a subscription that starts now to active yet.
+ACTIVATION_TRIES = 3
+ACTIVATION_WAIT_SECONDS = 1.5
+
+
+def _iso(ts: int) -> str:
+    return datetime.fromtimestamp(int(ts), timezone.utc).isoformat()
+
+
+def renewal_start(reader: dict, tier: str, now: datetime | None = None) -> int | None:
+    """When a new subscription to `tier` should first charge, in unix seconds: when the member's own
+    plan ends, if it's the same tier and ends far enough off, so they keep the days they paid for
+    (as buying the plan you're on always did). None: it charges at checkout and replaces what they
+    have now."""
+    renews = reader.get("renews_at")
+    if plan_of(reader)[0] != tier or reader.get("term") == "lifetime" or not renews:
+        return None
+    end = datetime.fromisoformat(renews)
+    if end - (now or _now()) < MIN_START_AHEAD:
+        return None
+    return int(end.timestamp())
+
+
+def subscription_grant(notes: dict) -> dict:
+    """What a subscription's notes grant each period: {tier, term}. Raises PaymentRejected for notes
+    bookd didn't write. v "3" marks subscriptions; orders carry "2" or nothing."""
+    tier, term = notes.get("tier"), notes.get("term")
+    if notes.get("app") != "bookd" or notes.get("v") != "3" or not notes.get("sub"):
+        raise PaymentRejected("That subscription isn't for a bookd plan.")
+    if term not in RECURRING_TERMS or not sells(tier, term):  # type: ignore[arg-type]
+        raise PaymentRejected("That subscription isn't for a bookd plan.")
+    return {"tier": tier, "term": term}
+
+
+def _later(a: str | None, b: str) -> bool:
+    """Whether ISO time `a` is at or after `b`. None is never."""
+    return a is not None and datetime.fromisoformat(a) >= datetime.fromisoformat(b)
+
+
+def apply_subscription(app: Bookd, entity: dict, payment_id: str | None = None) -> dict:
+    """Bring the member's plan in line with their Razorpay Subscription `entity`, as verify or a
+    webhook saw it. Returns the member's read doc. Raises PaymentRejected for a subscription bookd
+    didn't make.
+
+    Webhooks come late, twice and out of order, so this is safe to repeat:
+    - active, with a period that ends after the plan's renews_at: the plan runs to the end of that
+      period and renews. An earlier period changes nothing.
+    - authenticated: it starts later (start_at, when the plan the member has ends); it renews the
+      plan from then.
+    - halted (every retry of a charge failed), cancelled, completed or expired: the plan stops
+      renewing and runs until renews_at.
+    - created, pending (Razorpay retries the charge; RENEWAL_GRACE_DAYS covers it), paused: nothing.
+    A subscription that replaces another cancels it. One older than the member's own is stopped,
+    and so is any once they have Lifetime: neither changes their plan."""
+    notes = entity.get("notes") or {}
+    grant = subscription_grant(notes)
+    sub = notes["sub"]
+    sid = entity["id"]
+    created = int(entity.get("created_at") or 0)
+    status = entity.get("status")
+    reader = app.ensure(sub)
+    current = reader.get("subscription_id")
+
+    stale = current and current != sid and (reader.get("subscription_created_at") or 0) > created
+    if stale or reader.get("term") == "lifetime":
+        if status not in ENDED:
+            _stop_quietly(sid)
+        return reader
+    previous = current if current and current != sid and reader.get("auto_renew") else None
+
+    if status == "active" and entity.get("current_end"):
+        renews = _iso(entity["current_end"])
+        if current == sid and _later(reader.get("renews_at"), renews):
+            return reader
+        doc = app.renew_plan(sub, grant["tier"], grant["term"], renews, sid, created)
+        if payment_id:
+            # For the record: renews_at comes from Razorpay, so a charge applied twice adds nothing.
+            get_payment_store().record(payment_id, sub, payment_id, {**grant, "subscription_id": sid})
+    elif status == "authenticated":
+        if current == sid:
+            return reader
+        doc = app.set_subscription(sub, sid, created, True)
+    elif status == "halted" or status in ENDED:
+        if current == sid and reader.get("auto_renew"):
+            return app.set_subscription(sub, sid, created, False)
+        return reader
+    else:
+        return reader
+    if previous:
+        _stop_quietly(previous)
+    return doc
+
+
+def _stop_quietly(subscription_id: str) -> None:
+    """billing.stop at the cycle's end, for when the member's request has gone through already: a
+    failure is logged for someone to cancel it from Razorpay's dashboard."""
+    try:
+        billing.stop(subscription_id, at_cycle_end=True)
+    except PaymentUnavailable:
+        log.exception("couldn't cancel Razorpay subscription %s: cancel it from the dashboard", subscription_id)
+
+
+def stop_renewals(app: Bookd, sub: str) -> None:
+    """Cancel the member's subscription now, before their account goes. Raises PaymentUnavailable,
+    so nothing is erased while Razorpay could still charge them."""
+    reader = get_reader_store().get_by_sub(sub)
+    sid = (reader or {}).get("subscription_id")
+    if not sid or not reader.get("auto_renew"):  # type: ignore[union-attr]
+        return
+    billing.stop(sid, at_cycle_end=False)
+    app.set_subscription(sub, sid, reader.get("subscription_created_at"), False)  # type: ignore[union-attr]
 
 
 class RazorPayBilling:
-    """Razorpay Orders: change_tier makes an order, the app opens Razorpay Checkout's modal with
-    its id, and confirm grants the plan once the payment signature checks out."""
+    """Razorpay Subscriptions for monthly and yearly plans, Orders for Lifetime. change_tier makes
+    the subscription or order, the app opens Razorpay Checkout's modal with its id, and confirm
+    grants the plan once the payment signature checks out. Renewals, failed charges and
+    cancellations arrive as webhooks."""
 
     def _client(self) -> razorpay.Client:
         settings = get_settings()
@@ -490,6 +680,9 @@ class RazorPayBilling:
             # Casual has no term: it applies at once.
             return app.apply_plan(sub, tier), None
         amount = check_purchase(reader, tier, term)
+        if term in RECURRING_TERMS:
+            # Nothing changes until the first charge (or, for one that starts later, the checkout).
+            return reader, self._subscribe(reader, sub, tier, term, amount)
         t = TIERS[tier]
         try:
             order = self._client().order.create(
@@ -506,17 +699,85 @@ class RazorPayBilling:
             raise PaymentUnavailable(str(exc)) from exc
         checkout = {
             "provider": "razorpay",
+            "kind": "order",
             "key_id": get_settings().razorpay_id,
             "order_id": order["id"],
+            "subscription_id": None,
             "amount": order["amount"],
             "currency": order["currency"],
             "tier": tier,
             "term": term,
+            "starts_at": None,
         }
         # Nothing changes until the payment is confirmed.
         return app.ensure(sub), checkout
 
-    def confirm(self, app, sub, order_id, payment_id, signature):
+    def _plan_id(self, client: razorpay.Client, tier: str, term: str, amount: int, currency: str) -> str:
+        """The Razorpay Plan for `tier` each `term` at `amount`, made the first time it's needed."""
+        store = get_razorpay_plan_store()
+        key = store.key(get_settings().razorpay_id, tier, term, amount, currency)
+        found = store.get(key)
+        if found:
+            return found
+        t = TIERS[tier]  # type: ignore[index]
+        plan = client.plan.create(
+            {
+                "period": RAZORPAY_PERIODS[term],  # type: ignore[index]
+                "interval": 1,
+                "item": {
+                    "name": f"bookd {t.name}, {'monthly' if term == 'monthly' else 'yearly'}",
+                    "amount": amount,
+                    "currency": currency,
+                    "description": t.tagline,
+                },
+                "notes": {"app": "bookd", "tier": tier, "term": term},
+            }
+        )
+        return store.put(key, plan["id"])
+
+    def _subscribe(self, reader: dict, sub: str, tier: str, term: str, amount: int) -> dict:
+        own = plan_of(reader)[0]
+        if reader.get("auto_renew") and own == tier and reader.get("term") == term and plans.own_active(reader):
+            when = f" on {_day(reader['renews_at'])}" if reader.get("renews_at") else ""
+            raise PlanRefused("subscribed", f"Your {TIERS[tier].name} plan renews by itself{when}.")
+        t = TIERS[tier]  # type: ignore[index]
+        start_at = renewal_start(reader, tier)
+        client = self._client()
+        payload: dict = {
+            "total_count": SUBSCRIPTION_CYCLES[term],  # type: ignore[index]
+            "quantity": 1,
+            # Razorpay sends the member the mandate's notices: before each charge, after it, and
+            # when one fails.
+            "customer_notify": True,
+            # Note values are strings. v "3" marks subscriptions; orders carry "2".
+            "notes": {"app": "bookd", "sub": sub, "tier": tier, "term": term, "v": "3"},
+        }
+        if start_at:
+            payload["start_at"] = start_at
+        try:
+            payload["plan_id"] = self._plan_id(client, tier, term, amount, t.currency)
+            subscription = client.subscription.create(payload)
+        except Exception as exc:  # the SDK raises requests and razorpay.errors exceptions
+            raise PaymentUnavailable(str(exc)) from exc
+        return {
+            "provider": "razorpay",
+            "kind": "subscription",
+            "key_id": get_settings().razorpay_id,
+            "order_id": None,
+            "subscription_id": subscription["id"],
+            "amount": amount,
+            "currency": t.currency,
+            "tier": tier,
+            "term": term,
+            # The first charge, when it isn't at checkout.
+            "starts_at": _iso(start_at) if start_at else None,
+        }
+
+    def confirm(self, app, sub, order_id, payment_id, signature, subscription_id=None):
+        if subscription_id:
+            return self._confirm_subscription(app, sub, subscription_id, payment_id, signature)
+        if not order_id:
+            raise PaymentRejected("We couldn't confirm that payment.")
         client = self._client()
         try:
             client.utility.verify_payment_signature(
@@ -538,7 +799,128 @@ class RazorPayBilling:
         if notes.get("sub") != sub:
             raise PaymentRejected("That payment was for a different account.")
         grant = order_grant(notes, order.get("created_at"))
+        self._capture(client, order, payment_id)
         return grant_order(app, sub, order_id, payment_id, grant)
+
+    def _capture(self, client: razorpay.Client, order: dict, payment_id: str) -> None:
+        """Razorpay refunds a payment that is only authorized, so a plan is granted only for a
+        captured one. Auto-capture usually got there first; otherwise bookd captures it here.
+        Raises PaymentRejected for a payment of another order or one that didn't go through."""
+        try:
+            payment = client.payment.fetch(payment_id)
+        except razorpay.errors.BadRequestError:
+            raise PaymentRejected("We couldn't find that payment.")
+        except Exception as exc:
+            raise PaymentUnavailable(str(exc)) from exc
+        if payment.get("order_id") != order["id"] or payment.get("amount") != order["amount"]:
+            raise PaymentRejected("That payment wasn't for this order.")
+        if payment.get("status") == "authorized":
+            try:
+                payment = client.payment.capture(payment_id, order["amount"], {"currency": order["currency"]})
+            except razorpay.errors.BadRequestError:
+                # Auto-capture may have captured it in the meantime.
+                try:
+                    payment = client.payment.fetch(payment_id)
+                except Exception as exc:
+                    raise PaymentUnavailable(str(exc)) from exc
+            except Exception as exc:
+                raise PaymentUnavailable(str(exc)) from exc
+        if payment.get("status") != "captured":
+            raise PaymentRejected("That payment didn't go through.")
+
+    def _confirm_subscription(self, app, sub, subscription_id, payment_id, signature):
+        client = self._client()
+        try:
+            client.utility.verify_subscription_payment_signature(
+                {
+                    "razorpay_subscription_id": subscription_id,
+                    "razorpay_payment_id": payment_id,
+                    "razorpay_signature": signature,
+                }
+            )
+        except razorpay.errors.SignatureVerificationError:
+            raise PaymentRejected("We couldn't confirm that payment.")
+        for i in range(ACTIVATION_TRIES):
+            try:
+                entity = client.subscription.fetch(subscription_id)
+            except razorpay.errors.BadRequestError:
+                raise PaymentRejected("We couldn't find that subscription.")
+            except Exception as exc:
+                raise PaymentUnavailable(str(exc)) from exc
+            if (entity.get("notes") or {}).get("sub") != sub:
+                raise PaymentRejected("That payment was for a different account.")
+            if entity.get("status") != "created" or i == ACTIVATION_TRIES - 1:
+                break
+            time.sleep(ACTIVATION_WAIT_SECONDS)
+        # Still created: the subscription.activated webhook grants the plan, and the app waits for it.
+        return apply_subscription(app, entity, payment_id)
+
+    def cancel(self, app, sub):
+        reader = app.ensure(sub)
+        sid = reader.get("subscription_id")
+        if not sid or not reader.get("auto_renew"):
+            raise PlanRefused("not_renewing", "Your plan doesn't renew, so there's nothing to cancel.")
+        self.stop(sid, at_cycle_end=True)
+        return app.set_subscription(sub, sid, reader.get("subscription_created_at"), False)
+
+    def stop(self, subscription_id, at_cycle_end=True):
+        client = self._client()
+        try:
+            status = client.subscription.fetch(subscription_id).get("status")
+            if status in ENDED:
+                return
+            # Only a subscription in a billing cycle can stop at its end; one that hasn't started
+            # (authenticated) or is failing (pending, halted) stops now.
+            cycle_end = at_cycle_end and status == "active"
+            client.subscription.cancel(subscription_id, {"cancel_at_cycle_end": cycle_end})
+        except Exception as exc:  # the SDK raises requests and razorpay.errors exceptions
+            raise PaymentUnavailable(str(exc)) from exc
+
+    def webhook(self, app, body, signature):
+        secret = get_settings().razorpay_webhook_secret
+        if not secret:
+            raise PaymentUnavailable("RAZORPAY_WEBHOOK_SECRET isn't set.")
+        expected = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+        if not signature or not hmac.compare_digest(expected, signature):
+            raise PaymentRejected("Bad webhook signature.")
+        try:
+            event = json.loads(body)
+        except ValueError:
+            raise PaymentRejected("The webhook isn't JSON.")
+        name = event.get("event") or ""
+        payload = event.get("payload") or {}
+        if name == "order.paid":
+            self._order_paid(app, payload)
+            return
+        entity = (payload.get("subscription") or {}).get("entity")
+        if not name.startswith("subscription.") or not entity:
+            return
+        notes = entity.get("notes") or {}
+        if notes.get("app") != "bookd":
+            # Another app's subscription on the same Razorpay account.
+            return
+        payment = (payload.get("payment") or {}).get("entity") or {}
+        try:
+            apply_subscription(app, entity, payment.get("id") if payment.get("status") == "captured" else None)
+        except PaymentRejected:
+            log.warning("ignored %s for Razorpay subscription %s: notes %s", name, entity.get("id"), notes)
+
+    def _order_paid(self, app, payload: dict) -> None:
+        """order.paid: a Lifetime order was paid and captured. Grants it even when the member
+        closed the tab before the app could confirm; grant_order makes a second grant a no-op."""
+        order = (payload.get("order") or {}).get("entity") or {}
+        payment = (payload.get("payment") or {}).get("entity") or {}
+        notes = order.get("notes") or {}
+        if notes.get("app") != "bookd" or not notes.get("sub"):
+            # Another app's order on the same Razorpay account.
+            return
+        if not order.get("id") or not payment.get("id") or payment.get("status") != "captured":
+            return
+        try:
+            grant = order_grant(notes, order.get("created_at"))
+            grant_order(app, notes["sub"], order["id"], payment["id"], grant)
+        except (PaymentRejected, OrderRefused) as exc:
+            log.warning("ignored order.paid for Razorpay order %s: %s", order.get("id"), exc)
 
 
 billing: BillingProvider = RazorPayBilling()
