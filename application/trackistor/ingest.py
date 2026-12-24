@@ -75,15 +75,15 @@ def terms_to_sync() -> list[str]:
 	return list(seen)
 
 
-def queue_task(kind: str, requested_by: str, **fields) -> dict:
-	"""Admin requests the scraper picks up on its next poll. A pending task of the same kind/target is reused."""
+def queue_task(kind: str, requested_by: str, **fields) -> bool:
+	"""An admin request the scraper picks up on its next poll. False: the same one is waiting already."""
 	tasks = get_task_store()
-	existing = tasks.find_pending(kind, fields)
-	if existing:
-		return existing
-	doc = {"id": uuid4().hex, "kind": kind, **fields, "requestedBy": requested_by, "createdAt": _now(), "doneAt": None}
-	tasks.add(doc)
-	return doc
+	if tasks.find_pending(kind, fields):
+		return False
+	tasks.add({
+		"id": uuid4().hex, "kind": kind, **fields, "requestedBy": requested_by, "createdAt": _now(), "doneAt": None,
+	})
+	return True
 
 
 def pending_tasks() -> list[dict]:

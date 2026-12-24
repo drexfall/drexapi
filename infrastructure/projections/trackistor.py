@@ -31,7 +31,21 @@ class TrackistorReadModel(ProcessApplication):
 		})
 
 	@policy.register
+	def _bom_renamed(self, e: Bom.Renamed, processing_event):
+		get_bom_store().patch(str(e.originator_id), {
+			"name": e.name, "description": e.description, "updated_at": e.timestamp.isoformat(),
+		})
+
+	@policy.register
 	def _bom_item_added(self, e: Bom.ItemAdded, processing_event):
+		self._replay_bom_items(e)
+
+	@policy.register
+	def _bom_item_changed(self, e: Bom.ItemChanged, processing_event):
+		self._replay_bom_items(e)
+
+	@policy.register
+	def _bom_item_removed(self, e: Bom.ItemRemoved, processing_event):
 		self._replay_bom_items(e)
 
 	@policy.register

@@ -1,16 +1,31 @@
+import random
+import time
+from collections.abc import Callable
 from datetime import datetime, timezone
 from functools import lru_cache
 from uuid import UUID, uuid4
 
-from eventsourcing.application import Application
+from eventsourcing.application import AggregateNotFoundError, Application
+from eventsourcing.persistence import IntegrityError
 from eventsourcing.system import SingleThreadedRunner, System
 
 from application.projects.service import CommandError, ProjectNotFound
 from infrastructure.config import get_settings
 
 from domain.trackistor.aggregate import ALERT_TYPES, Alert, Bom, ProjectStores
-from infrastructure.persistence.trackistor import get_alert_store, get_bom_store
+from infrastructure.persistence.trackistor import (
+	TrackistorUnavailable,
+	get_alert_store,
+	get_bom_store,
+	get_member_store,
+	get_notification_store,
+)
 from infrastructure.projections.trackistor import TrackistorReadModel
+
+
+MAX_LISTS = 200
+MAX_ITEMS = 500
+MAX_QTY = 100_000
 
 
 class BomNotFound(ProjectNotFound):
@@ -38,6 +53,13 @@ def _items(items: list[dict]) -> list[dict]:
 	return out
 
 
+def _item(bom: Bom, item_id: str) -> dict:
+	item = next((i for i in bom.items if i["id"] == item_id), None)
+	if item is None:
+		raise BomNotFound(item_id)
+	return item
+
+
 class Trackistor(Application):
 	# pinned: the event store keys tables, env vars and notification logs on this name
 	name = "Catalogue"
@@ -52,26 +74,87 @@ class Trackistor(Application):
 	def get_bom(self, bid: UUID) -> Bom:
 		try:
 			bom = self.repository.get(bid)
-		except Exception as exc:
-			raise BomNotFound(str(bid)) from exc
+		except AggregateNotFoundError:
+			bom = self._bom_from_read_model(bid)
 		if not isinstance(bom, Bom) or bom.deleted:
 			raise BomNotFound(str(bid))
 		return bom
 
+	def _bom_from_read_model(self, bid: UUID) -> Bom:
+		"""The default event store is in memory, so a restart forgets every BOM while its read model
+		stays in Mongo. Carry on from there: the BOM's history starts over with its next change."""
+		doc = get_bom_store().get(str(bid))
+		if doc is None:
+			raise BomNotFound(str(bid))
+		return Bom._create(
+			Bom.Created, id=bid, timestamp=datetime.fromisoformat(doc["created_at"]),
+			**{k: doc[k] for k in ("project_id", "created_by", "name", "description", "items")},
+		)
+
+	def _change_bom(self, bid: UUID, change: Callable[[Bom], None], attempts: int = 8) -> None:
+		"""Load, change, save. Two changes at once clash on save, so the later one waits a moment
+		and starts over."""
+		for i in range(attempts):
+			bom = self.get_bom(bid)
+			change(bom)
+			try:
+				self.save(bom)
+				return
+			except IntegrityError:
+				if i == attempts - 1:
+					raise
+				time.sleep(random.uniform(0, 0.03 * (i + 1)))
+
 	def update_bom(self, bid: UUID, *, name: str, description: str, items: list[dict]) -> None:
-		bom = self.get_bom(bid)
-		bom.update(name, description, _items(items))
-		self.save(bom)
+		self._change_bom(bid, lambda bom: bom.update(name, description, _items(items)))
+
+	def rename_bom(self, bid: UUID, *, name: str, description: str) -> None:
+		self._change_bom(bid, lambda bom: bom.rename(name, description))
 
 	def add_bom_item(self, bid: UUID, *, product: str, qty: int, note: str | None = None) -> None:
-		bom = self.get_bom(bid)
-		bom.add_item(uuid4().hex, product, qty, note)
-		self.save(bom)
+		def add(bom: Bom) -> None:
+			same = next((i for i in bom.items if i["product"] == product), None)
+			if same is None and len(bom.items) >= MAX_ITEMS:
+				raise CommandError(f"A list holds up to {MAX_ITEMS} parts.")
+			if same and same["qty"] + qty > MAX_QTY:
+				raise CommandError(f"A list holds up to {MAX_QTY:,} of one part.")
+			bom.add_item(uuid4().hex, product, qty, note)
+
+		self._change_bom(bid, add)
+
+	def change_bom_item(self, bid: UUID, item_id: str, changes: dict) -> None:
+		"""`changes`: a new `qty`, a new `note`, or both."""
+
+		def change(bom: Bom) -> None:
+			item = _item(bom, item_id)
+			bom.change_item(item_id, changes.get("qty", item["qty"]), changes.get("note", item.get("note")))
+
+		self._change_bom(bid, change)
+
+	def remove_bom_item(self, bid: UUID, item_id: str) -> None:
+		def remove(bom: Bom) -> None:
+			_item(bom, item_id)
+			bom.remove_item(item_id)
+
+		self._change_bom(bid, remove)
 
 	def delete_bom(self, bid: UUID) -> None:
-		bom = self.get_bom(bid)
-		bom.delete()
-		self.save(bom)
+		self._change_bom(bid, lambda bom: bom.delete())
+
+	def erase(self, sub: str) -> None:
+		"""Forget a member: their lists, alerts, notifications and visits. BOMs made in a drexapi
+		project stay, because the project's other members use them."""
+		try:
+			docs = get_bom_store().list_for_owner(sub)
+		except TrackistorUnavailable:
+			return  # no database, so nothing was kept
+		for doc in docs:
+			if not doc["project_id"]:
+				self.delete_bom(UUID(doc["id"]))
+		for aid in get_alert_store().ids_for_user(sub):
+			self.delete_alert(UUID(aid))
+		get_notification_store().delete_for_user(sub)
+		get_member_store().delete(sub)
 
 	# --- alerts ---
 

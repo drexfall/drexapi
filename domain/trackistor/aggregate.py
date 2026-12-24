@@ -6,6 +6,9 @@ ALERT_TYPES = ("price_below", "price_drop", "back_in_stock")
 
 
 class Bom(Aggregate):
+	"""A list of parts to buy. The app calls it a list and shows it to `created_by`; ones made in a
+	drexapi project also carry its id."""
+
 	@event("Created")
 	def __init__(self, project_id: str, created_by: str, name: str, description: str, items: list):
 		self.project_id = project_id
@@ -32,6 +35,19 @@ class Bom(Aggregate):
 				]
 				return
 		self.items = [*self.items, {"id": item_id, "product": product, "qty": qty, "note": note}]
+
+	@event("Renamed")
+	def rename(self, name: str, description: str) -> None:
+		self.name = name
+		self.description = description
+
+	@event("ItemChanged")
+	def change_item(self, item_id: str, qty: int, note: str | None) -> None:
+		self.items = [{**i, "qty": qty, "note": note} if i["id"] == item_id else i for i in self.items]
+
+	@event("ItemRemoved")
+	def remove_item(self, item_id: str) -> None:
+		self.items = [i for i in self.items if i["id"] != item_id]
 
 	@event("ProductRemapped")
 	def remap_product(self, from_id: str, to_id: str) -> None:

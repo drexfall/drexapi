@@ -5,8 +5,21 @@ from infrastructure.persistence.trackistor import get_trackistor_store
 PAGE_SIZE = 24
 
 
-def _card(p: dict) -> dict:
-	return {k: p.get(k) for k in ("id", "slug", "name", "category", "image", "brand", "stats")}
+_STATS = {"bestPrice": None, "bestSite": None, "maxPrice": None, "inStockCount": 0, "listingCount": 0, "siteCount": 0}
+
+
+def card(p: dict) -> dict:
+	card = {k: p.get(k) for k in ("id", "slug", "name", "category", "image", "brand")}
+	return {**card, "attrs": p.get("attrs") or {}, "stats": {**_STATS, **(p.get("stats") or {})}}
+
+
+def _with_offers(products: list[dict]) -> list[dict]:
+	"""Cards with each store's best offer, what you can buy first and the cheapest of it on top."""
+	offers: dict[str, dict[str, dict]] = {}
+	listings = get_trackistor_store().listings_for_products([p["id"] for p in products], None)
+	for x in sorted(listings, key=lambda x: (not x["inStock"], x["price"])):
+		offers.setdefault(x["product"], {}).setdefault(x["site"], {k: x[k] for k in ("site", "price", "inStock")})
+	return [{**card(p), "offers": list(offers.get(p["id"], {}).values())} for p in products]
 
 
 def search_products(*, q: str, category: str | None, site: str | None, in_stock: bool, sort: str, page: int) -> dict:
@@ -14,14 +27,17 @@ def search_products(*, q: str, category: str | None, site: str | None, in_stock:
 		q=q, category=category, site=site, in_stock=in_stock, sort=sort,
 		skip=(page - 1) * PAGE_SIZE, limit=PAGE_SIZE,
 	)
-	return {"items": [_card(p) for p in items], "total": total, "page": page, "pageSize": PAGE_SIZE}
+	return {"items": _with_offers(items), "total": total, "page": page, "pageSize": PAGE_SIZE}
 
 
 def suggest(q: str) -> list[dict]:
-	q = q.strip()[:60]
+	q = q.strip()
 	if len(q) < 2:
 		return []
-	return [_card(p) for p in get_trackistor_store().suggest(q, 8)]
+	items, _ = get_trackistor_store().search(
+		q=q, category=None, site=None, in_stock=False, sort="relevance", skip=0, limit=8
+	)
+	return [card(p) for p in items]
 
 
 def find_product(slug_or_id: str) -> dict | None:
@@ -33,9 +49,8 @@ def product_detail(p: dict) -> dict:
 	# stores describe the same part differently; show the most detailed description, credited to its store
 	described = max((x for x in listings if x.get("infoScore", 0) > 0), key=lambda x: x["infoScore"], default=None)
 	return {
-		**_card(p),
+		**card(p),
 		"info": {**described["info"], "site": described["site"], "url": described["url"]} if described else None,
-		"attrs": p.get("attrs") or {},
 		"partTokens": p.get("partTokens") or [],
 		"aliases": p.get("aliases") or [],
 		"locked": bool(p.get("locked")),

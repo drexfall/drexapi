@@ -1,8 +1,6 @@
-import csv
-import io
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, status
 
 from application.projects.service import CommandError
 from application.trackistor.service import AlertNotFound, BomNotFound, Trackistor, get_trackistor_app
@@ -15,6 +13,7 @@ from infrastructure.persistence.trackistor import (
 )
 from domain.projects.aggregate import ADMIN, EDITOR, VIEWER, role_at_least
 from api.trackistor.dependencies import trackistor_ready
+from api.trackistor.export import bom_csv
 from api.trackistor.schemas import AlertCreate, AlertPatch, BomItemWrite, BomWrite, ProjectStoresWrite
 from api.projects.dependencies import RoleContext, require_role
 
@@ -110,7 +109,10 @@ def put_bom(bid: UUID, body: BomWrite, ctx: RoleContext = Depends(require_role(E
 def add_bom_item(bid: UUID, body: BomItemWrite, ctx: RoleContext = Depends(require_role(EDITOR)), app: Trackistor = Depends(_app)):
 	_bom_doc(ctx, bid)
 	_product_exists(body.product)
-	app.add_bom_item(bid, product=body.product, qty=body.qty, note=body.note)
+	try:
+		app.add_bom_item(bid, product=body.product, qty=body.qty, note=body.note)
+	except CommandError as exc:
+		raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc))
 	return {"id": str(bid)}
 
 
@@ -127,21 +129,7 @@ def delete_bom(bid: UUID, ctx: RoleContext = Depends(require_role(EDITOR)), app:
 def export_bom(bid: UUID, ctx: RoleContext = Depends(require_role(VIEWER))):
 	doc = _bom_doc(ctx, bid)
 	lines = price_bom(doc["items"], _project_sites(ctx))["lines"]
-	buf = io.StringIO()
-	w = csv.writer(buf, quoting=csv.QUOTE_ALL)
-	w.writerow(["Part", "Qty", "Note", "Best store", "Unit price (INR)", "Line total (INR)", "Link"])
-	for line in lines:
-		best = line["best"] or {}
-		w.writerow([
-			(line["product"] or {}).get("name"), line["qty"], line["note"] or "",
-			best.get("site", ""), best.get("price", ""), line["lineTotal"] if line["lineTotal"] is not None else "",
-			best.get("url", ""),
-		])
-	name = "".join(c if c.isalnum() or c in "._-" else "_" for c in doc["name"])
-	return Response(
-		buf.getvalue(), media_type="text/csv; charset=utf-8",
-		headers={"content-disposition": f'attachment; filename="{name}.csv"'},
-	)
+	return bom_csv(doc["name"], lines)
 
 
 # --- alerts (personal: each member sees and manages their own) ---

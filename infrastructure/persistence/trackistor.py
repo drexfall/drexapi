@@ -7,8 +7,11 @@ from pymongo import ASCENDING, DESCENDING, TEXT, ReplaceOne, UpdateOne
 from pymongo.database import Database
 
 from domain.trackistor.readmodels.store import (
+	AdminLogStore,
 	AlertStore,
 	BomStore,
+	MatchReviewStore,
+	MemberStore,
 	TrackistorStore,
 	NotificationStore,
 	ProjectStoresStore,
@@ -87,6 +90,7 @@ def _ensure_indexes(db: Database) -> None:
 	lst = db.trackistor_listings
 	lst.create_index([("site", ASCENDING), ("externalId", ASCENDING)], unique=True)
 	lst.create_index([("product", ASCENDING)])
+	lst.create_index([("matchMethod", ASCENDING), ("matchScore", ASCENDING)])
 	db.trackistor_price_points.create_index([("listing", ASCENDING), ("at", ASCENDING)])
 	db.trackistor_runs.create_index([("startedAt", DESCENDING)])
 	db.trackistor_search_terms.create_index([("term", ASCENDING)], unique=True)
@@ -94,29 +98,64 @@ def _ensure_indexes(db: Database) -> None:
 	db.trackistor_tasks.create_index([("doneAt", ASCENDING), ("createdAt", ASCENDING)])
 	db.trackistor_notifications.create_index([("user_id", ASCENDING), ("createdAt", DESCENDING)])
 	db.trackistor_boms.create_index([("project_id", ASCENDING), ("updated_at", DESCENDING)])
+	db.trackistor_boms.create_index([("created_by", ASCENDING), ("updated_at", DESCENDING)])
 	db.trackistor_boms.create_index([("items.product", ASCENDING)])
 	db.trackistor_alerts.create_index([("project_id", ASCENDING), ("user_id", ASCENDING)])
 	db.trackistor_alerts.create_index([("product", ASCENDING)])
 	db.trackistor_alerts.create_index([("active", ASCENDING)])
 	db.trackistor_project_stores.create_index([("stores_id", ASCENDING)])
+	db.trackistor_members.create_index([("lastSeenAt", DESCENDING)])
+	db.trackistor_members.create_index([("username", ASCENDING)])
 
 
 _NO_ID = {"_id": 0}
-_WORD = re.compile(r"[a-z0-9]+")
+# "0.96" and "3.3v" are one word each
+_WORD = re.compile(r"[a-z0-9]+(?:\.[a-z0-9]+)*")
 _POPULAR = [("stats.siteCount", -1), ("stats.inStockCount", -1), ("stats.listingCount", -1)]
 
 
-def _search_words(q: str) -> str:
+def _words(q: str) -> list[str]:
+	return _WORD.findall(q.lower().replace("\u00b5", "u").replace("\u03bc", "u").replace("\u03c9", " ohm"))
+
+
+def _root(word: str) -> str:
+	"""The part a word shares with its other forms: "wires" and "wire", "charger" and "charging"."""
+	if len(word) > 4 and word.endswith("ies"):
+		return word[:-3]
+	if len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
+		word = word[:-1]
+	for end in ("ing", "er"):
+		if len(word) > 6 and word.endswith(end):
+			return word[: -len(end)]
+	return word
+
+
+def _every_word(q: str) -> str:
+	"""A text search for parts that contain every word: it leaves out parts without the quoted ones.
+	The plain words find the parts to look at and score them."""
+	words = _words(q)
+	return " ".join([*(f'"{_root(w)}"' for w in words), *words])
+
+
+def _any_word(q: str) -> str:
 	"""Words for the text index. Part numbers are indexed without separators
 	("hcsr04"), so "HC-SR04" and "hc sr04" also try the joined form."""
-	words = _WORD.findall(q.lower())
+	words = _words(q)
 	if 1 < len(words) <= 4:
 		words.append("".join(words))
 	return " ".join(words)
 
 
-def _compact(q: str) -> str:
-	return "".join(_WORD.findall(q.lower()))
+# Best match: how well the words fit, then parts you can buy, sold by more stores. "Holder for X" and
+# other accessories go below X itself.
+_RANK = {
+	"$multiply": [
+		{"$meta": "textScore"},
+		{"$cond": [{"$gt": ["$stats.inStockCount", 0]}, 1, 0.6]},
+		{"$add": [1, {"$multiply": [0.15, {"$ifNull": ["$stats.siteCount", 0]}]}]},
+		{"$cond": [{"$ifNull": ["$attrs.acc", False]}, 0.7, 1]},
+	]
+}
 
 
 class MongoTrackistorStore:
@@ -183,41 +222,37 @@ class MongoTrackistorStore:
 		flt: dict = {}
 		if category:
 			flt["category"] = category
-		if in_stock:
-			flt["stats.inStockCount"] = {"$gt": 0}
 		if site:
-			flt["_id"] = {"$in": self._db.trackistor_listings.distinct("product", {"site": site})}
+			# "in stock" with a store chosen means in stock at that store
+			offer = {"site": site, **({"inStock": True} if in_stock else {})}
+			flt["_id"] = {"$in": self._db.trackistor_listings.distinct("product", offer)}
+		elif in_stock:
+			flt["stats.inStockCount"] = {"$gt": 0}
 		if sort == "price":
 			flt["stats.bestPrice"] = {"$ne": None}
+		order = [("stats.bestPrice", 1)] if sort == "price" else _POPULAR
 
-		def run(f: dict, order, projection=None):
-			cur = coll.find(f, {"_id": 0, **(projection or {})})
-			return list(cur.sort(order).skip(skip).limit(limit)), coll.count_documents(f)
+		def run(f: dict):
+			return list(coll.find(f, _NO_ID).sort([*order, ("_id", 1)]).skip(skip).limit(limit)), coll.count_documents(f)
+
+		def ranked(f: dict):
+			rows = coll.aggregate([
+				{"$match": f}, {"$set": {"rank": _RANK}}, {"$sort": {"rank": -1, "_id": 1}},
+				{"$skip": skip}, {"$limit": limit}, {"$unset": ["_id", "rank"]},
+			])
+			return list(rows), coll.count_documents(f)
 
 		if not q:
-			return run(flt, [("stats.bestPrice", 1)] if sort == "price" else _POPULAR)
-		tf = {**flt, "$text": {"$search": _search_words(q)}}
-		if sort == "price":
-			items, total = run(tf, [("stats.bestPrice", 1)])
-		elif sort == "relevance":
-			items, total = run(tf, [("score", {"$meta": "textScore"})], {"score": {"$meta": "textScore"}})
-		else:
-			items, total = run(tf, _POPULAR)
-		# the text index needs whole words; fall back to substring search for partial input like "esp3"
-		if total == 0:
-			rx = {"$regex": re.escape(q), "$options": "i"}
-			items, total = run(
-				{**flt, "$or": [{"name": rx}, {"aliases": rx}]},
-				[("stats.bestPrice", 1)] if sort == "price" else [("stats.siteCount", -1)],
-			)
-		return items, total
-
-	def suggest(self, q, limit):
-		ors: list[dict] = [{"name": {"$regex": re.escape(q), "$options": "i"}}]
-		compact = _compact(q)
-		if compact:
-			ors.append({"partTokens": compact})
-		return list(self._db.trackistor_products.find({"$or": ors}, _NO_ID).sort("stats.siteCount", -1).limit(limit))
+			return run(flt)
+		if _words(q):
+			for words in (_every_word(q), _any_word(q)):
+				f = {**flt, "$text": {"$search": words}}
+				items, total = ranked(f) if sort == "relevance" else run(f)
+				if total:
+					return items, total
+		# the text index needs one whole word; fall back to substring search for partial input like "esp3"
+		rx = {"$regex": re.escape(q), "$options": "i"}
+		return run({**flt, "$or": [{"name": rx}, {"aliases": rx}]})
 
 	def product_count(self):
 		return self._db.trackistor_products.estimated_document_count()
@@ -228,8 +263,11 @@ class MongoTrackistorStore:
 
 	# --- listings + price history ---
 
-	def listing_exists(self, listing_id):
-		return self._db.trackistor_listings.count_documents({"_id": listing_id}, limit=1) > 0
+	def listing(self, listing_id):
+		return self._db.trackistor_listings.find_one({"_id": listing_id}, _NO_ID)
+
+	def listings(self, ids):
+		return list(self._db.trackistor_listings.find({"_id": {"$in": list(ids)}}, {"_id": 0, "info": 0}))
 
 	def listings_for(self, product_id):
 		return list(
@@ -249,6 +287,15 @@ class MongoTrackistorStore:
 		if sites is not None:
 			q["site"] = {"$in": sites}
 		return self._db.trackistor_listings.find_one(q, {"_id": 0, "price": 1, "site": 1}, sort=[("price", 1)])
+
+	def uncertain_listings(self, below, skipped, skip, limit):
+		q: dict = {"matchMethod": "auto", "matchScore": {"$lt": below}}
+		if skipped:
+			# leave out this offer on this part only: a later regroup needs a fresh look
+			q["$nor"] = [{"_id": listing, "product": product} for listing, product in skipped]
+		coll = self._db.trackistor_listings
+		rows = coll.find(q, {"_id": 0, "info": 0}).sort([("matchScore", 1), ("_id", 1)]).skip(skip).limit(limit)
+		return list(rows), coll.count_documents(q)
 
 	def listing_count(self):
 		return self._db.trackistor_listings.estimated_document_count()
@@ -292,6 +339,28 @@ class MongoBomStore:
 	def list_for_project(self, project_id):
 		return list(self._coll.find({"project_id": project_id}, _NO_ID).sort("updated_at", -1))
 
+	def get_owned(self, bid, owner):
+		return self._coll.find_one({"_id": bid, "created_by": owner}, _NO_ID)
+
+	def list_for_owner(self, owner):
+		return list(self._coll.find({"created_by": owner}, _NO_ID).sort("updated_at", -1))
+
+	def count(self):
+		return self._coll.estimated_document_count()
+
+	def count_for_owner(self, owner):
+		return self._coll.count_documents({"created_by": owner})
+
+	def usage_by_owner(self, owners):
+		pipeline = [
+			{"$match": {"created_by": {"$in": list(owners)}}},
+			{"$group": {
+				"_id": "$created_by", "lists": {"$sum": 1},
+				"parts": {"$sum": {"$size": "$items"}}, "changedAt": {"$max": "$updated_at"},
+			}},
+		]
+		return {r.pop("_id"): r for r in self._coll.aggregate(pipeline)}
+
 	def ids_using(self, product_id):
 		return [d["id"] for d in self._coll.find({"items.product": product_id}, {"_id": 0, "id": 1})]
 
@@ -326,6 +395,9 @@ class MongoAlertStore:
 
 	def ids_using(self, product_id):
 		return [d["id"] for d in self._coll.find({"product": product_id}, {"_id": 0, "id": 1})]
+
+	def ids_for_user(self, user_id):
+		return [d["id"] for d in self._coll.find({"user_id": user_id}, {"_id": 0, "id": 1})]
 
 	def active_product_ids(self):
 		return set(self._coll.distinct("product", {"active": True}))
@@ -365,6 +437,9 @@ class MongoNotificationStore:
 	def mark_all_read(self, user_id):
 		self._coll.update_many({"user_id": user_id, "read": False}, {"$set": {"read": True}})
 
+	def delete_for_user(self, user_id):
+		self._coll.delete_many({"user_id": user_id})
+
 
 class MongoSearchTermStore:
 	def __init__(self, db: Database) -> None:
@@ -374,7 +449,10 @@ class MongoSearchTermStore:
 		self._coll.update_one({"term": term}, {"$inc": {"count": 1}, "$set": {"lastSearchedAt": at}}, upsert=True)
 
 	def popular(self, since, limit):
-		return [d["term"] for d in self._coll.find({"lastSearchedAt": {"$gte": since}}).sort("count", -1).limit(limit)]
+		return [d["term"] for d in self.top(since, limit)]
+
+	def top(self, since, limit):
+		return list(self._coll.find({"lastSearchedAt": {"$gte": since}}, _NO_ID).sort([("count", -1), ("term", 1)]).limit(limit))
 
 
 class MongoTaskStore:
@@ -390,8 +468,69 @@ class MongoTaskStore:
 	def pending(self):
 		return list(self._coll.find({"doneAt": None}, _NO_ID).sort("createdAt", 1))
 
+	def cancel(self, task_id):
+		return self._coll.find_one_and_delete({"_id": task_id, "doneAt": None}, projection=_NO_ID)
+
 	def ack(self, ids, at: datetime):
 		return self._coll.update_many({"_id": {"$in": ids}, "doneAt": None}, {"$set": {"doneAt": at}}).modified_count
+
+
+class MongoMemberStore:
+	"""Everyone who has signed in to Trackistor, as they were on their last visit."""
+
+	def __init__(self, db: Database) -> None:
+		self._coll = db.trackistor_members
+
+	def seen(self, sub, fields, at):
+		self._coll.update_one(
+			{"_id": sub}, {"$set": {**fields, "sub": sub, "lastSeenAt": at}, "$setOnInsert": {"firstSeenAt": at}}, upsert=True
+		)
+
+	def page(self, q, role, skip, limit):
+		flt: dict = {"role": role} if role else {}
+		if q:
+			has = {"$regex": re.escape(q), "$options": "i"}
+			flt["$or"] = [{"username": has}, {"email": has}, {"name": has}]
+		rows = self._coll.find(flt, _NO_ID).sort([("lastSeenAt", -1), ("_id", 1)]).skip(skip).limit(limit)
+		return list(rows), self._coll.count_documents(flt)
+
+	def get_by_username(self, username):
+		return self._coll.find_one({"username": username}, _NO_ID)
+
+	def names(self, subs):
+		rows = self._coll.find({"_id": {"$in": list(subs)}}, {"username": 1, "name": 1})
+		return {r["_id"]: r.get("name") or r["username"] for r in rows}
+
+	def count(self, role=None):
+		return self._coll.count_documents({"role": role} if role else {})
+
+	def delete(self, sub):
+		self._coll.delete_one({"_id": sub})
+
+
+class MongoMatchReviewStore:
+	def __init__(self, db: Database) -> None:
+		self._coll = db.trackistor_match_reviews
+
+	def approve(self, listing_id, product_id, by, at):
+		self._coll.replace_one(
+			{"_id": listing_id}, {"_id": listing_id, "product": product_id, "by": by, "at": at}, upsert=True
+		)
+
+	def approved(self):
+		return [(r["_id"], r["product"]) for r in self._coll.find({}, {"product": 1})]
+
+
+class MongoAdminLogStore:
+	"""Trackistor's entries in drexapi's audit log. New ones go in through accounts.get_audit_store()."""
+
+	def __init__(self, db: Database) -> None:
+		self._coll = db.audit
+
+	def page(self, prefix, skip, limit):
+		q = {"action": {"$regex": f"^{re.escape(prefix)}"}}
+		rows = self._coll.find(q, _NO_ID).sort("created_at", -1).skip(skip).limit(limit)
+		return list(rows), self._coll.count_documents(q)
 
 
 # Adapters only hold a reference to the database, so build them per call; that
@@ -428,3 +567,15 @@ def get_search_term_store() -> SearchTermStore:
 
 def get_task_store() -> TaskStore:
 	return MongoTaskStore(get_db())
+
+
+def get_member_store() -> MemberStore:
+	return MongoMemberStore(get_db())
+
+
+def get_match_review_store() -> MatchReviewStore:
+	return MongoMatchReviewStore(get_db())
+
+
+def get_admin_log_store() -> AdminLogStore:
+	return MongoAdminLogStore(get_db())

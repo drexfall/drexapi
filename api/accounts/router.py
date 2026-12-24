@@ -59,6 +59,7 @@ def _password_reset(principal: Principal = Depends(require_principal)):
 
 def _delete_me(principal: Principal = Depends(require_principal)):
 	from application.bookd.service import PaymentUnavailable, get_bookd_app, stop_renewals
+	from application.trackistor.service import get_trackistor_app
 
 	# Before the login goes: an account that can't stop its bookd renewals isn't deleted.
 	try:
@@ -74,6 +75,7 @@ def _delete_me(principal: Principal = Depends(require_principal)):
 	get_accounts_app().delete(principal.sub)
 	# products keyed by sub forget the member too
 	get_bookd_app().erase(principal.sub)
+	get_trackistor_app().erase(principal.sub)
 	get_audit_store().append({
 		"action": "user.deleted", "actor": None, "target_type": "user",
 		"target_id": principal.sub, "metadata": {"sub": principal.sub},
