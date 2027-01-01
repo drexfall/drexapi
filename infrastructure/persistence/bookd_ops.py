@@ -1,6 +1,6 @@
 """bookd's operational data: usage events for the admin dashboard and the authors' studio charts
 (each author sees only their own books, in aggregate), and messages people send
-(DMCA notices, book requests, feedback). In memory without MONGODB_URI, Mongo with it.
+(DMCA notices, book requests, feedback), and where the landing page's pictures are. In memory without MONGODB_URI, Mongo with it.
 
 Usage events are only sent by readers who agreed to them (and whose browser doesn't ask not to be
 tracked). They carry no IP address and no account id: `uid` is a salted hash of the reader's id,
@@ -72,6 +72,16 @@ class InMemoryEventStore:
 			if d.get("uid"):
 				seen.setdefault(d["uid"], set()).add(d["day"])
 		return [sorted(v) for v in seen.values()]
+
+	def by_hour(self, days: int, types: list[str], offset: int = 0) -> list[dict]:
+		"""[{weekday (0 Monday), hour, n}]: when events of `types` happened, on a clock `offset` minutes
+		ahead of UTC."""
+		c: Counter = Counter()
+		for d in self._since(days):
+			if d["type"] in types:
+				at = d["at"] + timedelta(minutes=offset)
+				c[(at.weekday(), at.hour)] += 1
+		return [{"weekday": w, "hour": h, "n": n} for (w, h), n in sorted(c.items())]
 
 	def top(self, days: int, field: str, types: list[str], limit: int, books: list[str] | None = None) -> list[dict]:
 		"""[{key, n}]: the most common values of `field` among events of `types` (on `books`, when given)."""
@@ -155,6 +165,16 @@ class MongoEventStore:
 			{"$project": {"_id": 0, "days": 1}},
 		])
 		return [sorted(r["days"]) for r in rows]
+
+	def by_hour(self, days: int, types: list[str], offset: int = 0) -> list[dict]:
+		sign, m = ("-" if offset < 0 else "+"), abs(offset)
+		at = {"date": "$at", "timezone": f"{sign}{m // 60:02d}:{m % 60:02d}"}
+		rows = self._coll.aggregate([
+			self._match(days, type={"$in": types}),
+			{"$group": {"_id": {"w": {"$isoDayOfWeek": at}, "h": {"$hour": at}}, "n": {"$sum": 1}}},
+			{"$sort": {"_id.w": 1, "_id.h": 1}},
+		])
+		return [{"weekday": r["_id"]["w"] - 1, "hour": r["_id"]["h"], "n": r["n"]} for r in rows]
 
 	def top(self, days: int, field: str, types: list[str], limit: int, books: list[str] | None = None) -> list[dict]:
 		rows = self._coll.aggregate([
@@ -249,6 +269,43 @@ class MongoMessageStore:
 # --- selection ---
 
 _override: dict | None = None
+
+
+# --- the landing page's pictures ---
+
+
+class InMemoryLandingStore:
+	"""The list generate() last saved (application/bookd/landing_covers.py): one doc, replaced whole."""
+
+	def __init__(self) -> None:
+		self._doc: dict | None = None
+
+	def get(self) -> dict | None:
+		return self._doc
+
+	def put(self, doc: dict) -> None:
+		self._doc = dict(doc)
+
+
+class MongoLandingStore:
+	_ID = "current"
+
+	def __init__(self) -> None:
+		from infrastructure.persistence.bookd import _mongo_db
+
+		s = get_settings()
+		self._c = _mongo_db(s.mongo_uri, s.mongo_db)["bookd_landing"]
+
+	def get(self) -> dict | None:
+		return self._c.find_one({"_id": self._ID}, {"_id": 0})
+
+	def put(self, doc: dict) -> None:
+		self._c.replace_one({"_id": self._ID}, {**doc, "_id": self._ID}, upsert=True)
+
+
+@lru_cache
+def get_landing_store():
+	return MongoLandingStore() if get_settings().mongo_uri else InMemoryLandingStore()
 
 
 def set_ops_stores(*, events=None, messages=None) -> None:

@@ -51,6 +51,8 @@ class ChildControls(CamelModel):
 
 class FamilyMember(Reviewer):
 	id: str
+	# a manager answers members' asks and gets books for them; always member while the Marketplace is off
+	role: Literal["manager", "member"] = "member"
 	joined_at: str | None
 	child: bool = False
 	# a child's switches; null for anyone else
@@ -59,10 +61,20 @@ class FamilyMember(Reviewer):
 	adult: bool = False
 
 
+# How a group's members get its books: they ask first, they add them by themselves, or only whoever runs the
+# group adds them.
+MemberBooks = Literal["ask", "add", "off"]
+Rank = Literal["admin", "manager", "member"]
+
+
 class Family(CamelModel):
 	"""The member's family. owner: their plan has the family flag (code and members shown);
 	member: they belong to someone's; none: neither."""
 	role: Literal["owner", "member", "none"]
+	# the owner is its admin; null outside a group
+	rank: Rank | None = None
+	# as the admin chose; null outside a group and while the Marketplace is off
+	member_books: MemberBooks | None = None
 	# a Duo (two adults, no child accounts) or a Family
 	kind: Literal["family", "duo"] = "family"
 	# the owner's plan still has the family flag, so the family stands
@@ -72,14 +84,20 @@ class Family(CamelModel):
 	# people the family can hold, the owner included
 	seats: int
 	owner: Reviewer | None
+	# everyone but the owner, for the owner; the members under them, for a manager; empty for a member
 	members: list[FamilyMember]
 	joined_at: str | None
-	# children's asks waiting on the owner; 0 for anyone else
+	# asks for books waiting on the owner or a manager; 0 for a member
 	requests: int = 0
 
 
 class FamilyJoinIn(CamelModel):
 	code: str = Field(min_length=4, max_length=16)
+
+
+class FamilyPatch(CamelModel):
+	"""PATCH /me/family, by the group's admin."""
+	member_books: MemberBooks
 
 
 class FamilyMemberPatch(CamelModel):
@@ -89,6 +107,7 @@ class FamilyMemberPatch(CamelModel):
 	feed: bool | None = None
 	post: bool | None = None
 	approve_adds: bool | None = None
+	role: Literal["manager", "member"] | None = None
 
 
 class AddRequestChild(Reviewer):
@@ -97,16 +116,20 @@ class AddRequestChild(Reviewer):
 
 
 class AddRequest(CamelModel):
-	"""A child's ask to add a book. It lapses after 30 days without an answer."""
+	"""An ask to add a book, from `child`: a child, or any member who has to ask first. It lapses after
+	30 days without an answer."""
 	id: str
 	child: AddRequestChild
 	book: BookCard
+	# what buying it costs, once the month's books are used up; None when it isn't for sale, or while the
+	# Marketplace is off
+	price: int | None = None
 	created_at: str
 
 
 class AddRequests(CamelModel):
-	"""GET /me/family/requests, and what approve and deny leave: the asks waiting on the owner,
-	newest first."""
+	"""GET /me/family/requests, and what approve and deny leave: the asks waiting on the owner or a
+	manager, newest first."""
 	requests: list[AddRequest]
 
 

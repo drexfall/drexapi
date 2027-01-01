@@ -31,7 +31,7 @@ class Settings(BaseSettings):
     # --- API docs (Scalar at /): where Auth0 sends the browser back after "Authorize".
     # Set it to the docs page's URL in each deployment, and list it among the Auth0 app's
     # Allowed Callback URLs.
-    docs_redirect_uri: str = "http://localhost:8000"
+    docs_redirect_uri: str = "http://fedora:8000"
     # Locally: a deployed drexapi's base URL (e.g. https://api.example.com). The docs page
     # then lets "Try it" requests go to either this server or that one. Leave it empty in
     # deployments.
@@ -107,6 +107,8 @@ class Settings(BaseSettings):
     bookd_country_header: str = "CF-IPCountry"
     # Whether a reader whose country is unknown may open books with a country rule.
     bookd_unknown_country_allowed: bool = True
+    # Bearer token for bookd's scheduled jobs (POST /bookd/landing/generate). Unset, they refuse everyone.
+    bookd_jobs_token: str = ""
     # Salt for the pseudonymous reader ids in usage events. Set it in production; changing it
     # makes earlier events count as other readers.
     bookd_events_salt: str = "bookd-dev-salt"

@@ -110,6 +110,24 @@ class _MemColl:
 		if d is not None:
 			d[field] = d.get(field, 0) + by
 
+	def tally(self, doc: dict, by: dict[str, int]) -> None:
+		"""Add to a doc's numbers, starting it from `doc` when it isn't there yet. `doc` holds none of the
+		fields in `by`."""
+		d = self._docs.setdefault(doc["id"], dict(doc))
+		for field, n in by.items():
+			d[field] = d.get(field, 0) + n
+
+	def sums(self, q: dict, by: tuple[str, ...], fields: tuple[str, ...]) -> list[dict]:
+		"""`fields` added up over the docs that match: a row for each different set of `by` values."""
+		out: dict[tuple, dict] = {}
+		for d in self._docs.values():
+			if _matches(d, q):
+				key = tuple(d.get(k) for k in by)
+				row = out.setdefault(key, dict(zip(by, key)) | dict.fromkeys(fields, 0))
+				for f in fields:
+					row[f] += d.get(f) or 0
+		return list(out.values())
+
 	def delete_many(self, q: dict) -> int:
 		gone = [k for k, d in self._docs.items() if _matches(d, q)]
 		for k in gone:
@@ -168,6 +186,25 @@ class _MongoColl:
 
 	def inc(self, did: str, field: str, by: int) -> None:
 		self._c.update_one({"_id": did}, {"$inc": {field: by}})
+
+	def tally(self, doc: dict, by: dict[str, int]) -> None:
+		"""Add to a doc's numbers, starting it from `doc` when it isn't there yet. `doc` holds none of the
+		fields in `by`."""
+		from pymongo.errors import DuplicateKeyError
+
+		try:
+			self._c.update_one({"_id": doc["id"]}, {"$inc": by, "$setOnInsert": doc}, upsert=True)
+		except DuplicateKeyError:
+			# Another request started it at the same moment.
+			self._c.update_one({"_id": doc["id"]}, {"$inc": by})
+
+	def sums(self, q: dict, by: tuple[str, ...], fields: tuple[str, ...]) -> list[dict]:
+		"""`fields` added up over the docs that match: a row for each different set of `by` values."""
+		rows = self._c.aggregate([
+			{"$match": _mq(q)},
+			{"$group": {"_id": {k: f"${k}" for k in by}, **{f: {"$sum": f"${f}"} for f in fields}}},
+		])
+		return [{k: r["_id"].get(k) for k in by} | {f: r[f] for f in fields} for r in rows]
 
 	def delete_many(self, q: dict) -> int:
 		return self._c.delete_many(_mq(q)).deleted_count
@@ -456,6 +493,10 @@ class ReportStore:
 	def open_count(self) -> int:
 		return self._c.count({"status": "open"})
 
+	def count_about(self, sub: str) -> dict[str, int]:
+		"""Reports of a member's profile, snippets, comments and books, by status."""
+		return {s: self._c.count({"target_sub": sub, "status": s}) for s in ("open", "removed", "dismissed")}
+
 	def forget_reporter(self, sub: str) -> None:
 		"""A deleted account's reports stay for the moderation record, without who sent them."""
 		self._c.update_many({"reporter": sub}, {"reporter": None})
@@ -514,13 +555,14 @@ class LendStore:
 
 
 class FamilyStore:
-	"""Families: the owner's family {id = owner sub, code, created_at}, and each member's
-	membership {id = member sub, family (owner sub, or None after leaving), joined_at,
-	last_joined_at, last_family, child, controls {feed, post, approve_adds}}. Memberships outlive
-	leaving, to enforce FAMILY_REJOIN_DAYS; leaving, removal and a family's end reset child and
-	controls."""
+	"""Families: the owner's family {id = owner sub, code, created_at, member_books (how members get
+	books: ask / add / off; missing until the owner picks)}, and each member's membership {id =
+	member sub, family (owner sub, or None after leaving), joined_at, last_joined_at, last_family,
+	child, controls {feed, post, approve_adds}, role ("manager", else a member)}. Memberships outlive
+	leaving, to enforce FAMILY_REJOIN_DAYS; leaving, removal and a family's end reset child, controls
+	and role."""
 
-	_LEFT = {"family": None, "joined_at": None, "child": False, "controls": None}
+	_LEFT = {"family": None, "joined_at": None, "child": False, "controls": None, "role": None}
 
 	def __init__(self) -> None:
 		self._families = _coll("bookd_families", [([("code", ASC)], {"unique": True, "sparse": True})])
@@ -540,10 +582,13 @@ class FamilyStore:
 		return rows[0] if rows else None
 
 	def set_code(self, owner: str, code: str) -> dict:
-		existing = self._families.get(owner)
-		doc = {"id": owner, "owner": owner, "code": code, "created_at": (existing or {}).get("created_at") or _now()}
+		existing = self._families.get(owner) or {}
+		doc = {**existing, "id": owner, "owner": owner, "code": code, "created_at": existing.get("created_at") or _now()}
 		self._families.upsert(doc)
 		return doc
+
+	def set_member_books(self, owner: str, how: str) -> None:
+		self._families.update_one({"id": owner}, {"member_books": how})
 
 	def delete_family(self, owner: str) -> None:
 		self._families.delete_many({"id": owner})
@@ -570,8 +615,12 @@ class FamilyStore:
 	def join(self, sub: str, owner: str, at: str) -> None:
 		self._members.upsert({
 			"id": sub, "sub": sub, "family": owner, "joined_at": at, "last_joined_at": at, "last_family": owner,
-			"child": False, "controls": None,
+			"child": False, "controls": None, "role": None,
 		})
+
+	def set_role(self, sub: str, role: str | None) -> None:
+		"""role: "manager", or None for a member."""
+		self._members.update_one({"id": sub}, {"role": role})
 
 	def leave(self, sub: str) -> None:
 		self._members.update_one({"id": sub}, self._LEFT)
@@ -725,9 +774,10 @@ class SuspensionStore:
 
 
 class AddRequestStore:
-	"""A family child's asks to add a book, for the family's owner to approve: {id = child sub|book,
-	owner, child, book, status (pending / approved / denied), created_at, decided_at}. The id holds
-	a sub, so it never leaves drexapi: the API names a request by the child's member id and slug."""
+	"""Asks to add a book, for whoever runs the Duo or Family to approve: {id = child sub|book, owner,
+	child, book, status (pending / approved / denied), created_at, decided_at}. `child` is whoever
+	asked: only children did at first, and any member can now (sharing.add_rule). The id holds a
+	sub, so it never leaves drexapi: the API names a request by the asker's member id and slug."""
 
 	def __init__(self) -> None:
 		self._c = _coll("bookd_add_requests", [
@@ -754,8 +804,12 @@ class AddRequestStore:
 		"""The owner's asks still waiting, newest first; older than `since` have lapsed."""
 		return self._c.find({"owner": owner, "status": "pending", "created_at": {"$gte": since}}, [("created_at", DESC)])
 
-	def count_pending(self, owner: str, since: str) -> int:
-		return self._c.count({"owner": owner, "status": "pending", "created_at": {"$gte": since}})
+	def asked_by(self, child: str, books: list[str], since: str) -> set[str]:
+		"""Which of `books` this member asked for and still waits on."""
+		if not books:
+			return set()
+		ids = [self._id(child, b) for b in books]
+		return {d["book"] for d in self._c.find({"id": {"$in": ids}, "status": "pending", "created_at": {"$gte": since}})}
 
 	def count_asked(self, child: str, since: str) -> int:
 		return self._c.count({"child": child, "created_at": {"$gte": since}})

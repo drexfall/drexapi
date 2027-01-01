@@ -43,6 +43,9 @@ class Reader(Aggregate):
 		self.unlocks: dict[str, list[str]] = {}
 		# [{"book": slug, "added_at": iso}] newest first
 		self.my_list: list[dict] = []
+		# Slugs of books someone paid for in the Marketplace, for this member to keep. They never count
+		# against a month's books, and one taken out of the library goes back in for nothing.
+		self.bought: list[str] = []
 		# "monthly", "annual" or "lifetime" for a bought plan; None on Casual and on plans from before
 		# terms (they were monthly)
 		self.term: str | None = None
@@ -199,11 +202,11 @@ class Reader(Aggregate):
 
 	def add_book(self, book: str, period: str, at: str, allowed: int | None) -> int:
 		"""Adds `book` to the library. Returns adds used this period.
-		In the library already: nothing happens. Added earlier this period: listed again for free (Listed).
-		Otherwise spends an add (BookAdded); raises QuotaReached when none are left."""
+		In the library already: nothing happens. Added earlier this period, or bought: listed again for
+		free (Listed). Otherwise spends an add (BookAdded); raises QuotaReached when none are left."""
 		if self.in_list(book):
 			return self.adds_used(period)
-		if book in self.adds.get(period, []):
+		if book in self.adds.get(period, []) or book in self.bought:
 			self._listed(book=book, at=at)
 			return self.adds_used(period)
 		if allowed is not None and self.adds_used(period) >= allowed:
@@ -215,6 +218,18 @@ class Reader(Aggregate):
 	def _book_added(self, book: str, period: str, at: str) -> None:
 		self.my_list = [{"book": book, "added_at": at}, *self.my_list]
 		self.adds = {**self.adds, period: [*self.adds.get(period, []), book]}
+
+	def buy_book(self, book: str, at: str, order: str) -> None:
+		"""A book paid for by `order`: theirs to keep, and in the library now. Bought already: nothing
+		happens, so granting an order twice is safe."""
+		if book not in self.bought:
+			self._book_bought(book=book, at=at, order=order)
+
+	@event("BookBought")
+	def _book_bought(self, book: str, at: str, order: str) -> None:
+		self.bought = [*self.bought, book]
+		if not self.in_list(book):
+			self.my_list = [{"book": book, "added_at": at}, *self.my_list]
 
 	def remove_from_list(self, book: str) -> None:
 		# Removing gives no add back: the month's ledger keeps the book.

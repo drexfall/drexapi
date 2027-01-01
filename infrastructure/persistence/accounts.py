@@ -1,7 +1,12 @@
+import re
 from functools import lru_cache
 
 from domain.accounts.readmodels.store import ProfileStore, AuditStore
 from infrastructure.config import Settings, get_settings
+
+
+# What search() looks in.
+_SEARCHED = ("username", "email", "display_name")
 
 
 class InMemoryProfileStore:
@@ -37,6 +42,16 @@ class InMemoryProfileStore:
         rows = sorted(self._by_id.values(), key=lambda d: d["created_at"], reverse=True)
         return [dict(d) for d in rows[skip : skip + limit]]
 
+    def search(self, q: str, limit: int) -> list[dict]:
+        """Profiles whose username, email or display name contains `q`, whatever its case."""
+        needle = q.lower()
+        hits = (
+            dict(d)
+            for d in self._by_id.values()
+            if any(needle in (d.get(k) or "").lower() for k in _SEARCHED)
+        )
+        return [d for d, _ in zip(hits, range(limit))]
+
     def count(self) -> int:
         return len(self._by_id)
 
@@ -50,6 +65,11 @@ class InMemoryAuditStore:
 
     def list(self, limit: int, skip: int) -> list[dict]:
         return list(reversed(self._rows))[skip : skip + limit]
+
+    def list_prefix(self, prefix: str, limit: int, skip: int) -> "tuple[list[dict], int]":
+        """Entries whose action starts with `prefix`, newest first, and how many there are."""
+        rows = [dict(r) for r in reversed(self._rows) if r["action"].startswith(prefix)]
+        return rows[skip : skip + limit], len(rows)
 
     def count(self) -> int:
         return len(self._rows)
@@ -95,6 +115,10 @@ class MongoProfileStore:
             .limit(limit)
         )
 
+    def search(self, q: str, limit: int) -> list[dict]:
+        has = {"$regex": re.escape(q), "$options": "i"}
+        return list(self._coll.find({"$or": [{k: has} for k in _SEARCHED]}, {"_id": 0}).limit(limit))
+
     def count(self) -> int:
         return self._coll.count_documents({})
 
@@ -108,6 +132,8 @@ class MongoAuditStore:
             settings.mongo_db
         ]["audit"]
         self._coll.create_index([("created_at", ASCENDING)])
+        # list_prefix: one app's entries, without reading everyone else's.
+        self._coll.create_index([("action", ASCENDING)])
 
     def append(self, entry: dict) -> None:
         self._coll.insert_one(dict(entry))
@@ -119,6 +145,11 @@ class MongoAuditStore:
             .skip(skip)
             .limit(limit)
         )
+
+    def list_prefix(self, prefix: str, limit: int, skip: int) -> "tuple[list[dict], int]":
+        q = {"action": {"$regex": f"^{re.escape(prefix)}"}}
+        rows = self._coll.find(q, {"_id": 0}).sort("created_at", -1).skip(skip).limit(limit)
+        return list(rows), self._coll.count_documents(q)
 
     def count(self) -> int:
         return self._coll.count_documents({})

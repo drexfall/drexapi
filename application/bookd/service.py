@@ -202,11 +202,16 @@ class Bookd(Application):
         library already or was added earlier this month; otherwise it spends one of this month's
         books (in a Duo or Family, one of the group's), and raises QuotaReached when none are left.
 
-        Never checks a child's approval: the routes do, and the owner's approve route calls this to
-        add the book."""
+        Never checks whether they have to ask first (sharing.approval_for): the routes do, and
+        approving an ask calls this to add the book."""
         e = e or plans.effective(self.ensure(sub))
         period = add_period()
         return self._retry(sub, lambda r: r.add_book(book, period, _now().isoformat(), e.allowance))
+
+    def buy_book(self, sub: str, book: str, order: str) -> None:
+        """Put a book that `order` paid for in the member's library, for them to keep. It never counts
+        against a month's books. Buying it again changes nothing."""
+        self._retry(sub, lambda r: r.buy_book(book, _now().isoformat(), order))
 
     def remove_from_list(self, sub: str, book: str) -> None:
         self._retry(sub, lambda r: r.remove_from_list(book))
@@ -266,7 +271,7 @@ class Bookd(Application):
         reviewed books, the Library for books on `shelves`, Reading now for currently-reading.
 
         Shelved books spend this month's books in goodreads.adds_order until none are left; the
-        rest are skipped. `blocked`: a child whose adds wait for approval, who gets no adds.
+        rest are skipped. `blocked`: someone who has to ask before they add a book, who gets none.
         Progress rows are written straight to the store, so they never post a reading status."""
         store = get_review_store()
         added = kept = 0
@@ -304,7 +309,7 @@ class Bookd(Application):
             fits, over = goodreads.split_adds(
                 ordered,
                 in_library=r.in_list,
-                free=lambda slug: slug in r.adds.get(period, []),
+                free=lambda slug: slug in r.adds.get(period, []) or slug in r.bought,
                 left=e.left(r.adds_used(period)),
                 blocked=blocked,
             )
@@ -357,8 +362,9 @@ class Bookd(Application):
     def erase(self, sub: str) -> None:
         """Forget the member's bookd data: plan, list, progress, reviews and usage stats, and
         through social.erase_member their snippets, comments, reactions, follows, blocks, add
-        requests and family. Reports they sent stay for the moderation record, without their name,
-        and so does a suspension. The month's adds stay spent."""
+        requests, cart and family. Books they bought go with their list. Reports they sent stay for
+        the moderation record, without their name, and so does a suspension. The month's adds stay
+        spent."""
         # Imported here: social imports queries, which imports plans.
         from application.bookd import social
 
@@ -398,6 +404,8 @@ class OrderRefused(Exception):
 
 # Razorpay refuses orders under ₹1.
 MIN_AMOUNT = 100
+# The `kind` note on an order for books. Plan orders have none.
+BOOKS_ORDER = "books"
 # Orders from before plans v2 carry no "v" note. They're honoured this long after Razorpay made them:
 # signatures never expire, and orders verified before the deploy aren't in PaymentStore, so this
 # window is what stops them being replayed.
@@ -422,6 +430,16 @@ class BillingProvider(Protocol):
     ) -> dict:
         """Checks what the checkout modal handed back (for an order or a subscription) and grants
         the plan it was for. Returns the member's read doc. Raises PaymentRejected and OrderRefused."""
+        ...
+
+    def order_books(self, sub: str, amount: int, currency: str) -> dict:
+        """An order for books from the Marketplace: {order_id, key_id, amount, currency}. What it's for
+        is market.py's to keep. Raises PaymentUnavailable."""
+        ...
+
+    def confirm_books(self, sub: str, order_id: str, payment_id: str, signature: str) -> None:
+        """Checks what the checkout modal handed back for an order_books order. Raises
+        PaymentRejected."""
         ...
 
     def cancel(self, app: Bookd, sub: str) -> dict:
@@ -773,12 +791,50 @@ class RazorPayBilling:
             "starts_at": _iso(start_at) if start_at else None,
         }
 
+    def order_books(self, sub, amount, currency):
+        try:
+            order = self._client().order.create(
+                {
+                    "amount": amount,
+                    "currency": currency,
+                    # Razorpay caps receipts at 40 characters, so the member goes in notes.
+                    "receipt": f"bookd-books-{int(_now().timestamp())}",
+                    "notes": {"app": "bookd", "sub": sub, "kind": BOOKS_ORDER},
+                }
+            )
+        except Exception as exc:  # the SDK raises requests and razorpay.errors exceptions
+            raise PaymentUnavailable(str(exc)) from exc
+        return {
+            "order_id": order["id"],
+            "key_id": get_settings().razorpay_id,
+            "amount": order["amount"],
+            "currency": order["currency"],
+        }
+
+    def confirm_books(self, sub, order_id, payment_id, signature):
+        client = self._client()
+        order = self._signed_order(client, sub, order_id, payment_id, signature)
+        if (order.get("notes") or {}).get("kind") != BOOKS_ORDER:
+            raise PaymentRejected("That order isn't for books.")
+        self._capture(client, order, payment_id)
+
     def confirm(self, app, sub, order_id, payment_id, signature, subscription_id=None):
         if subscription_id:
             return self._confirm_subscription(app, sub, subscription_id, payment_id, signature)
         if not order_id:
             raise PaymentRejected("We couldn't confirm that payment.")
         client = self._client()
+        order = self._signed_order(client, sub, order_id, payment_id, signature)
+        notes = order.get("notes") or {}
+        if notes.get("kind") == BOOKS_ORDER:
+            raise PaymentRejected("That order isn't for a bookd plan.")
+        grant = order_grant(notes, order.get("created_at"))
+        self._capture(client, order, payment_id)
+        return grant_order(app, sub, order_id, payment_id, grant)
+
+    def _signed_order(self, client: razorpay.Client, sub: str, order_id: str, payment_id: str, signature: str) -> dict:
+        """The order a signed payment proof is for. Raises PaymentRejected for a bad signature, or an
+        order made for someone else."""
         try:
             client.utility.verify_payment_signature(
                 {
@@ -795,15 +851,12 @@ class RazorPayBilling:
             raise PaymentRejected("We couldn't find that order.")
         except Exception as exc:
             raise PaymentUnavailable(str(exc)) from exc
-        notes = order.get("notes") or {}
-        if notes.get("sub") != sub:
+        if (order.get("notes") or {}).get("sub") != sub:
             raise PaymentRejected("That payment was for a different account.")
-        grant = order_grant(notes, order.get("created_at"))
-        self._capture(client, order, payment_id)
-        return grant_order(app, sub, order_id, payment_id, grant)
+        return order
 
     def _capture(self, client: razorpay.Client, order: dict, payment_id: str) -> None:
-        """Razorpay refunds a payment that is only authorized, so a plan is granted only for a
+        """Razorpay refunds a payment that is only authorized, so an order is granted only for a
         captured one. Auto-capture usually got there first; otherwise bookd captures it here.
         Raises PaymentRejected for a payment of another order or one that didn't go through."""
         try:
@@ -906,8 +959,8 @@ class RazorPayBilling:
             log.warning("ignored %s for Razorpay subscription %s: notes %s", name, entity.get("id"), notes)
 
     def _order_paid(self, app, payload: dict) -> None:
-        """order.paid: a Lifetime order was paid and captured. Grants it even when the member
-        closed the tab before the app could confirm; grant_order makes a second grant a no-op."""
+        """order.paid: a Lifetime order, or one for books, was paid and captured. Grants it even when
+        the member closed the tab before the app could confirm; granting either twice is a no-op."""
         order = (payload.get("order") or {}).get("entity") or {}
         payment = (payload.get("payment") or {}).get("entity") or {}
         notes = order.get("notes") or {}
@@ -917,6 +970,12 @@ class RazorPayBilling:
         if not order.get("id") or not payment.get("id") or payment.get("status") != "captured":
             return
         try:
+            if notes.get("kind") == BOOKS_ORDER:
+                # Imported here: market imports this module.
+                from application.bookd import market
+
+                market.grant(app, order["id"], payment["id"])
+                return
             grant = order_grant(notes, order.get("created_at"))
             grant_order(app, notes["sub"], order["id"], payment["id"], grant)
         except (PaymentRejected, OrderRefused) as exc:

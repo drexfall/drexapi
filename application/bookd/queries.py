@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from application.bookd import discovery, plans, reviews
 from application.bookd.discovery import Taste
 from application.bookd.goodreads import CatalogIndex
-from application.bookd.visibility import available, tag_slug, tags_of
+from application.bookd.visibility import available, geo_allows, tag_slug, tags_of
 from domain.bookd import languages
 from domain.bookd.tiers import (
     PREVIEW_CHAPTERS,
@@ -23,7 +23,7 @@ from infrastructure.persistence.bookd import (
     get_progress_store,
     get_review_store,
 )
-from infrastructure.persistence.bookd_social import get_lend_store, get_like_store
+from infrastructure.persistence.bookd_social import get_flag_store, get_lend_store, get_like_store
 
 # The genres with Library rows (discovery.GENRES); studio.py reads them from here too.
 GENRE_ROWS = discovery.GENRES
@@ -114,9 +114,9 @@ class Access:
     lent: bool
     # books still to add this month (a Duo's or Family's, shared); None = unlimited
     adds_left: int | None
-    # 0 when the book is in adds[this month], else 1
+    # 0 when the book is in adds[this month] or was bought for them, else 1
     add_cost: int
-    # "needed" | "pending" | None (sharing.approval_for)
+    # "needed" | "pending" | "off" | None (sharing.approval_for)
     approval: str | None
     # someone in the member's Duo or Family shares this book with them (sharing.shared_by)
     shared: bool = False
@@ -141,6 +141,27 @@ def chapter_lock(access: Access, idx: int) -> LockReason | None:
 def adds_this_month(reader: dict, period: str | None = None) -> list[str]:
     """Books the member added in `period` (this month by default). Docs from before plans v2 have none."""
     return (reader.get("adds") or {}).get(period or add_period(), [])
+
+
+def bought(reader: dict) -> list[str]:
+    """Books someone paid for in the Marketplace, for this member to keep."""
+    return reader.get("bought") or []
+
+
+def keeps(reader: dict | None, b: dict) -> bool:
+    """Whether the member can still open a book its author took out of the catalog: they bought it. The
+    studio marks such a book `kept`. One an admin switched off isn't, and nobody opens it."""
+    return bool(b.get("kept")) and reader is not None and b["slug"] in bought(reader)
+
+
+def _own_books(reader: dict, books: list[dict], country: str | None) -> dict[str, dict]:
+    """{slug: book} for a member's own rows: `books`, and the ones they keep (keeps)."""
+    out = {b["slug"]: b for b in books}
+    for slug in bought(reader):
+        b = _books_by_slug().get(slug)
+        if b and keeps(reader, b) and geo_allows(b, country):
+            out[slug] = b
+    return out
 
 
 def in_library(reader: dict | None, book: str) -> bool:
@@ -171,9 +192,9 @@ def access_for(reader: dict | None, book: str, e: plans.Effective | None = None)
         owner=owner,
         lent=lent,
         adds_left=e.left(len(used)),
-        add_cost=0 if book in used else 1,
+        add_cost=0 if book in used or book in bought(reader) else 1,
         # Nothing to approve for a book they have, wrote or get shared.
-        approval=None if (mine or owner or shared) else sharing.approval_for(sub, book),
+        approval=None if (mine or owner or shared) else sharing.approval_for(sub, book, reader, e),
         shared=shared,
     )
 
@@ -228,7 +249,7 @@ def me(
     from application.bookd import sharing
 
     e = plans.effective(reader)
-    state = sharing.member_state(reader["sub"])
+    state = sharing.member_state(reader["sub"], e)
     share = reader.get("share_reading")
     return {
         "user": {
@@ -256,12 +277,36 @@ def me(
             # None until the app has asked them
             "share_reading": None if share is None else bool(share),
             "family_role": state["role"],
+            "family_rank": state["rank"],
+            "book_rule": state["books"],
             "child": bool(state["child"]),
             # only for a child
             "controls": state["controls"] if state["child"] else None,
         },
         "usage": usage_for(reader, e),
     }
+
+
+# Every card asks for this switch, so it is read from the store at most this often. Flipping it here
+# (set_narration) shows at once.
+_NARRATION_TTL = 30
+_narration_cache: tuple[float, bool] | None = None
+
+
+def narration_enabled() -> bool:
+    """The admins' switch for recorded audiobooks (PUT /admin/settings). Off, the default: no book
+    says it has one, no track or its URL is sent, and the Library has no "With audiobooks" row. The
+    recordings stay stored. Read-aloud in the reader's own voice isn't part of it."""
+    global _narration_cache
+    if _narration_cache is None or time.monotonic() - _narration_cache[0] > _NARRATION_TTL:
+        _narration_cache = (time.monotonic(), bool(get_flag_store().get("narration_enabled", False)))
+    return _narration_cache[1]
+
+
+def set_narration(on: bool) -> None:
+    global _narration_cache
+    get_flag_store().set("narration_enabled", on)
+    _narration_cache = (time.monotonic(), on)
 
 
 def card(b: dict) -> dict:
@@ -272,7 +317,7 @@ def card(b: dict) -> dict:
         "cover_url": b.get("cover_url"),
         "year": b.get("year"),
         "genres": b.get("genres", []),
-        "has_narration": bool(b.get("has_narration")),
+        "has_narration": bool(b.get("has_narration")) and narration_enabled(),
         "language": b.get("language") or "en",
         "tags": tags_of(b),
     }
@@ -307,16 +352,16 @@ def _catalog_rows(
 
     From the top: the member's list (less the books they're reading, which Continue reading has),
     pinned rows, popular in their country, Top in each genre they picked, Popular in each language
-    they picked (when they picked more than one), Where to start and With audiobooks, then every
+    they picked (when they picked more than one), Where to start and With audiobooks (while narration is on), then every
     other genre, warmest to the picked ones first (the genre web, discovery.py). Suggestion rows
     leave out books the member owns; a book near the start of one row moves to the back of rows
     below it; and a row with fewer than MIN_FRESH new books has run out and is left out, so the
     next-warmest genre takes its place."""
     taste = taste or Taste()
-    by_slug = {b["slug"]: b for b in books}
     rows: list[tuple[str, str, list[dict]]] = []
     owned: set[str] = set()
     if reader is not None:
+        by_slug = _own_books(reader, books, country)
         reading = {p["book"] for p in get_progress_store().recent(reader["sub"], CONTINUE_LIMIT)}
         mine = [by_slug[i["book"]] for i in reader["my_list"] if i["book"] in by_slug]
         owned = {b["slug"] for b in mine}
@@ -352,7 +397,8 @@ def _catalog_rows(
     featured = [b for b in pool if b.get("featured")]
     if not taste.genres:
         add("start-here", "Where to start", featured)
-    add("narrated", "With audiobooks", [b for b in pool if b.get("has_narration")])
+    if narration_enabled():
+        add("narrated", "With audiobooks", [b for b in pool if b.get("has_narration")])
     web = discovery.genre_web(books)
     for g, _warmth in web.after(list(taste.genres)):
         genre_row(g)
@@ -427,7 +473,7 @@ def catalog(
         hero = featured[day % len(featured)] if featured else (books[0] if books else None)
         hero_doc = (get_catalog_store().book(hero["slug"]) or hero) if hero else None
         if reader is not None:
-            by_slug = {b["slug"]: b for b in books}
+            by_slug = _own_books(reader, books, country)
             for p in get_progress_store().recent(reader["sub"], CONTINUE_LIMIT):
                 b = by_slug.get(p["book"])
                 if b:
@@ -532,11 +578,11 @@ def book_detail(slug: str, reader: dict | None, b: dict | None = None) -> dict |
     access = access_for(reader, slug)
     prog = get_progress_store().get(reader["sub"], slug) if reader else None
     # Imported here: sharing imports this module.
-    from application.bookd import sharing
+    from application.bookd import prices, sharing
 
     share = sharing.share_state(reader["sub"], reader, slug) if reader else {"shareable": False, "shared_by_me": False, "shared_by": None}
     tracks = []
-    for t in b.get("tracks", []):
+    for t in b.get("tracks", []) if narration_enabled() else []:
         # Track n opens when chapter n does. LibriVox track numbers don't always match the
         # chapters; the rule goes by the index anyway.
         lock = chapter_lock(access, t["idx"])
@@ -567,9 +613,12 @@ def book_detail(slug: str, reader: dict | None, b: dict | None = None) -> dict |
         # every chapter opens for them (old builds)
         "unlocked": access.in_library or access.owner or access.lent or access.shared,
         "add_cost": access.add_cost,
+        "bought": bool(reader) and slug in bought(reader),
+        "kept": bool(b.get("kept")),
         "approval": access.approval,
-        # the shared shelf of a Duo or Family
-        "shareable": share["shareable"],
+        "price": prices.price_of(b, prices.book_price()) if prices.market_enabled() else None,
+        # the shared shelf of a Duo or Family, which only has books from the catalog
+        "shareable": share["shareable"] and not b.get("disabled"),
         "shared_by_me": share["shared_by_me"],
         "shared_by": share["shared_by"],
         "progress": progress_doc(prog, b.get("chapter_count", 0)) if prog else None,

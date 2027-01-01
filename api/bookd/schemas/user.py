@@ -4,7 +4,7 @@ from domain.bookd.tiers import TierId
 
 from api.bookd.schemas.base import CamelModel
 from api.bookd.schemas.plan import Term
-from api.bookd.schemas.sharing import ChildControls
+from api.bookd.schemas.sharing import ChildControls, MemberBooks, Rank
 
 
 class OwnAuthor(CamelModel):
@@ -51,6 +51,11 @@ class User(CamelModel):
 	share_reading: bool | None = None
 	# their place in a family: they own one, belong to one, or neither
 	family_role: Literal["owner", "member", "none"] = "none"
+	# their rank in it: its owner is the admin; null outside one
+	family_rank: Rank | None = None
+	# how they get books they don't pay for: "add" unless their Duo's or Family's members ask first, or
+	# can't
+	book_rule: MemberBooks = "add"
 	# a family child: the owner's switches below decide what they can do
 	child: bool = False
 	# the owner's switches; only for a child

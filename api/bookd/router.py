@@ -1,9 +1,11 @@
+import hmac
 import ipaddress
 import logging
 import re
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Request, status
+import requests
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, Request, status
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
@@ -12,7 +14,7 @@ from api.bookd import schemas as s
 from api.deps import Principal, require_principal
 from api.permissions import BOOKD_ADMIN
 from application.accounts import get_accounts_app
-from application.bookd import discovery, epub_export, goodreads, queries, reviews, studio
+from application.bookd import discovery, earnings, epub_export, goodreads, queries, reading, reviews, studio
 from application.bookd import landing_covers as landing
 from application.bookd import plans as plan_rules
 from application.bookd.queries import chapter_lock
@@ -190,17 +192,20 @@ def _lock_error(lock: str, access: "queries.Access") -> BookdError:
         # Only plans with a monthly allowance get here.
         return BookdError(403, "locked", _limit_message(access.tier), lock)
     if access.approval == "pending":
-        return BookdError(403, "locked", "Waiting for the family's owner to approve this book.", lock)
+        return BookdError(403, "locked", "You asked for this book. It opens once someone says yes.", lock)
     if access.approval == "needed":
-        return BookdError(403, "locked", "Ask the family's owner to add this book.", lock)
+        return BookdError(403, "locked", "Ask for this book to keep reading.", lock)
+    if access.approval == "off":
+        return BookdError(403, "locked", "Someone who runs your group has to add this book for you.", lock)
     return BookdError(403, "locked", "Add this book to your library to keep reading.", lock)
 
 
 def open_book(slug: str, request: Request, p: Principal | None) -> dict:
     """The stored book, if this reader may open it: 404 when it's not in the catalog or switched
-    off (admins still see those), 451 when it isn't available in their country."""
+    off (admins still see those, and whoever bought a book its author took out keeps it), 451 when
+    it isn't available in their country."""
     b = get_catalog_store().book(slug)
-    if not b or (b.get("disabled") and not (p and p.can(BOOKD_ADMIN))):
+    if not b or (b.get("disabled") and not (p and (p.can(BOOKD_ADMIN) or queries.keeps(_app().ensure(p.sub), b)))):
         raise _not_found()
     if not geo_allows(b, request_country(request)) and not (p and p.can(BOOKD_ADMIN)):
         raise BookdError(451, "unavailable_in_region", "This book isn't available where you are.")
@@ -297,7 +302,7 @@ def plans():
     """The plans on sale, in order, with their prices for a month, a year and for life, and the
     chapters everyone reads free."""
     return {
-        "plans": [t.doc() for t in TIERS.values()],
+        "plans": [t.doc(narration=queries.narration_enabled()) for t in TIERS.values()],
         "offers": plan_rules.offers(),
         "preview_chapters": PREVIEW_CHAPTERS,
         "guest_chapters": GUEST_CHAPTERS,
@@ -410,27 +415,22 @@ def catalog_row(
 
 # --- the landing page's covers ---
 
-_SLUG = r"^[a-z0-9-]{1,120}$"
-_PICTURE = {200: {"content": {"image/webp": {}}}, 304: {}, 404: {"model": s.ApiError}}
 
-
-def _not_ready() -> BookdError:
-    # Not 503: the app reads a 503 as the whole API being down.
-    return BookdError(
-        404, "not_ready", "The covers are on their way. Try again in a few seconds.", headers={"Retry-After": "3"}
-    )
+def jobs_token(authorization: str | None = Header(default=None)) -> None:
+    """Only bookd's scheduled jobs: `Authorization: Bearer <BOOKD_JOBS_TOKEN>`."""
+    token = get_settings().bookd_jobs_token
+    scheme, _, given = (authorization or "").partition(" ")
+    if not token or scheme.lower() != "bearer" or not hmac.compare_digest(given.strip().encode(), token.encode()):
+        raise BookdError(401, "unauthorized", "This needs the jobs token.")
 
 
 @router.get("/landing/covers", response_model=s.LandingCovers, responses={404: {"model": s.ApiError}})
-def landing_covers(response: Response, leave: str | None = Query(default=None, pattern=_SLUG)):
-    """The landing page's pictures of covers (application/bookd/landing_covers.py): where each one is,
-    how its covers are laid out, and the shelf's books. `leave`: the tour's own book, which the strips
-    and the shelf leave out. 404 "not_ready" while the covers download (try again shortly), 404
-    "not_found" with no covers to show."""
+def landing_covers(response: Response):
+    """The landing page's pictures of covers (application/bookd/landing_covers.py): where each one is on
+    ImageKit, how its covers are laid out, and the shelf's books. Made by POST /landing/generate; 404
+    before the first."""
     try:
-        got = landing.manifest(leave)
-    except landing.NotReady:
-        raise _not_ready()
+        got = landing.manifest()
     except LookupError:
         raise BookdError(404, "not_found", "There are no covers to show.")
     # Asked for again on each visit: it names the pictures' versions, and they change.
@@ -438,53 +438,29 @@ def landing_covers(response: Response, leave: str | None = Query(default=None, p
     return got
 
 
-def _picture(name: str, leave: str | None, v: str | None, if_none_match: str | None) -> Response:
+@router.post(
+    "/landing/generate",
+    response_model=s.LandingGenerated,
+    dependencies=[Depends(jobs_token)],
+    responses={401: {"model": s.ApiError}, 409: {"model": s.ApiError}, 424: {"model": s.ApiError}},
+)
+def landing_generate():
+    """Makes the landing page's pictures from today's catalog and uploads them to ImageKit. For a weekly
+    job. Answers when they are up, which can take a minute. `changed` false: the covers are the same as
+    last time, so nothing was uploaded. On any error the page keeps the pictures it had."""
     try:
-        c = landing.resolve(v)
-    except landing.NotReady:
-        raise _not_ready()
-    except landing.Stale:
-        raise BookdError(404, "stale", "Those covers have changed. Ask for the list again.")
+        return landing.generate()
+    except landing.Busy:
+        raise BookdError(409, "busy", "The pictures are being made right now.")
+    except landing.NoImageKit:
+        raise BookdError(409, "no_imagekit", "ImageKit isn't configured (IMAGEKIT_PRIVATE).")
     except LookupError:
-        raise BookdError(404, "not_found", "There are no covers to show.")
-    leave_ = landing.leave_of(c, leave)
-    etag = f'"{c.version}-{name}-{leave_}"'
-    # A URL carries its version (from /landing/covers), and the picture at one never changes.
-    # Asked for without one, it may change soon.
-    headers = {
-        "ETag": etag,
-        "Cache-Control": "public, max-age=31536000, immutable" if v == c.version else "public, max-age=300",
-    }
-    if if_none_match and etag in {t.strip().removeprefix("W/") for t in if_none_match.split(",")}:
-        return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)
-    return Response(landing.draw(c, name, leave_), media_type="image/webp", headers=headers)
-
-
-@router.get("/landing/wall", response_class=Response, responses=_PICTURE)
-def landing_wall(v: str | None = None, if_none_match: str | None = Header(default=None)):
-    """The wall of covers behind the landing page's closing questions."""
-    return _picture("wall", None, v, if_none_match)
-
-
-@router.get("/landing/shelf", response_class=Response, responses=_PICTURE)
-def landing_shelf(
-    v: str | None = None,
-    leave: str | None = Query(default=None, pattern=_SLUG),
-    if_none_match: str | None = Header(default=None),
-):
-    """The tour's shelf: its covers side by side, the app showing each on its own."""
-    return _picture("shelf", leave, v, if_none_match)
-
-
-@router.get("/landing/strips/{index}", response_class=Response, responses=_PICTURE)
-def landing_strip(
-    index: int = Path(ge=0, lt=landing.STRIPS),
-    v: str | None = None,
-    leave: str | None = Query(default=None, pattern=_SLUG),
-    if_none_match: str | None = Header(default=None),
-):
-    """One of the soft rows of covers above and below the tour's shelf."""
-    return _picture(f"strip-{index}", leave, v, if_none_match)
+        raise BookdError(409, "no_covers", "The catalog has no covers to show.")
+    except landing.TooFewCovers as exc:
+        raise BookdError(424, "too_few_covers", str(exc))
+    except (requests.RequestException, RuntimeError) as exc:
+        log.warning("landing covers: upload failed: %s", exc)
+        raise BookdError(424, "upload_failed", "ImageKit didn't take the pictures. The last ones stay.")
 
 
 # --- health ---
@@ -570,6 +546,8 @@ def chapter(
     c = get_catalog_store().chapter(slug, n)
     if not c:
         raise BookdError(404, "not_found", "This book doesn't have that chapter.")
+    # What the author gave this chapter for itself rides with its entry on the book.
+    own = next((x for x in b.get("chapters", []) if x.get("idx") == n), {})
     return {
         "book": {
             "slug": b["slug"],
@@ -578,12 +556,14 @@ def chapter(
             "chapter_count": b.get("chapter_count", 0),
             "language": b.get("language") or "en",
             "paper": b.get("paper"),
+            "look": b.get("look"),
         },
         "idx": c["idx"],
         "title": c["title"],
         "paragraphs": c["paragraphs"],
         "format": c.get("format"),
-        "paper": next((x.get("paper") for x in b.get("chapters", []) if x.get("idx") == n), None),
+        "paper": own.get("paper"),
+        "look": own.get("look"),
     }
 
 
@@ -601,14 +581,14 @@ def _add_book(
     e = plan_rules.effective(reader)
     if queries.in_library(reader, slug):
         return {"in_my_list": True, "usage": queries.usage_for(reader, e)}
-    if free_only and slug not in queries.adds_this_month(reader):
+    if free_only and slug not in queries.adds_this_month(reader) and slug not in queries.bought(reader):
         raise BookdError(
             403,
             "locked",
             "Adding this book uses one of your books for this month. Update bookd to add it.",
             "unlock",
         )
-    if sharing.add_needs_approval(p.sub):
+    if sharing.approval_for(p.sub, slug, reader, e):
         rate_limit("add_request", f"sub:{p.sub}", 30, 86_400)
         try:
             sharing.request_add(p.sub, slug)
@@ -696,9 +676,10 @@ def list_add(
     app: Bookd = Depends(_app),
 ):
     """Add a book to the library. It uses one of this month's books unless it was added earlier this
-    month: 403 locked / limit_reached when none are left. A family child whose adds need approval
-    gets 202 {pending: true} and the owner is asked. Old app builds (no X-Bookd-Client) only get the
-    adds that cost nothing; the rest answer 403 locked / unlock."""
+    month or bought: 403 locked / limit_reached when none are left. Someone who has to ask first (a
+    family child, or a Duo's or Family's members with the Marketplace on) gets 202 {pending: true}
+    and whoever runs their group is asked; 403 refused / ask_off when they can't ask. Old app builds
+    (no X-Bookd-Client) only get the adds that cost nothing; the rest answer 403 locked / unlock."""
     return _add_book(slug, request, response, p, app, free_only=not new_client(request))
 
 
@@ -719,17 +700,22 @@ def put_progress(
     slug: str,
     body: s.ProgressIn,
     request: Request,
+    background: BackgroundTasks,
     p: Principal = Depends(member),
     app: Bookd = Depends(_app),
 ):
     """Save the member's place. The first place saved in a book, from a new app build's reader
-    (not the sign-in merge, which sends X-Bookd-Merge: 1), may post an "is reading" snippet."""
+    (not the sign-in merge, which sends X-Bookd-Merge: 1), may post an "is reading" snippet. Past the
+    free chapters of a book that's paid by the view, the day's first place saved is a view."""
     count = queries.chapter_count(slug)
     if count is None:
         raise _not_found()
     if body.chapter_idx >= count:
         raise BookdError(400, "bad_index", "This book doesn't have that chapter.")
     first = app.save_progress(p.sub, slug, body.chapter_idx, body.paragraph)
+    if body.chapter_idx >= PREVIEW_CHAPTERS and earnings.paid_by_view(slug):
+        # After the reply: a reader never waits for it.
+        background.add_task(earnings.viewed, p.sub, slug, body.chapter_idx)
     if first and new_client(request) and request.headers.get("x-bookd-merge") != "1":
         # Social applies the member's rules (the switch, age, the daily cap). A status is never
         # worth failing the save for.
@@ -846,6 +832,12 @@ def my_reviews(
     return queries.my_reviews(p.sub, offset, limit)
 
 
+@router.get("/me/reading", response_model=s.Reading)
+def my_reading(p: Principal = Depends(member), app: Bookd = Depends(_app)):
+    """The member's own reading in figures: their Library, how far they are in each book, their genres and ratings."""
+    return reading.reading(p.sub, app.ensure(p.sub))
+
+
 @router.put(
     "/me/reviews/{slug}",
     response_model=s.Review,
@@ -911,11 +903,14 @@ def import_goodreads(
     plan = goodreads.plan(rows, queries.catalog_index(), lambda b: available(b, country))
     report = plan.report(queries.card)
     if not body.dry_run:
+        # Imported here: sharing imports plans and queries.
+        from application.bookd import sharing
+
         app.ensure(p.sub)
         every = {x for r in rows for x in r.shelves}
         shelves = every if body.shelves is None else {x.lower() for x in body.shelves} & every
         report["applied"] = app.import_goodreads(
-            p.sub, _reviewer(p), plan.matches, shelves, body.overwrite
+            p.sub, _reviewer(p), plan.matches, shelves, body.overwrite, blocked=sharing.add_rule(p.sub) != "add"
         )
     return report
 
@@ -946,8 +941,6 @@ def book_epub(
     open_idx = [c["idx"] for c in b.get("chapters", []) if chapter_lock(access, c["idx"]) is None]
     if not open_idx:
         raise BookdError(403, "locked", "Your plan doesn't open any of this book yet.", "upgrade")
-    if max(open_idx) >= (TIERS["peach"].chapters or 0):
-        count_against_cap(app, reader, slug)
     store = get_catalog_store()
     chapters = [c for c in (store.chapter(slug, i) for i in open_idx) if c]
     total = len(b.get("chapters", []))

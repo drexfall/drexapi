@@ -11,7 +11,7 @@ def _fresh(rid: str, sub: str, ts: str) -> dict:
 	# have no plan_v and read through tiers.plan_of.
 	return {
 		"id": rid, "sub": sub, "tier": FREE_TIER, "family": False, "duo": False, "plan_v": 2, "renews_at": None,
-		"unlocks": {}, "adds": {}, "my_list": [], "created_at": ts, "updated_at": ts,
+		"unlocks": {}, "adds": {}, "my_list": [], "bought": [], "created_at": ts, "updated_at": ts,
 		"term": None, "adult_confirmed_at": None, "profile_public": False, "author": None,
 		"deactivated_at": None, "share_reading": None,
 		"subscription_id": None, "subscription_created_at": None, "auto_renew": False,
@@ -111,6 +111,17 @@ class BookdReadModel(ProcessApplication):
 			books = adds.get(e.period, [])
 			if e.book not in books:
 				doc["adds"] = {**adds, e.period: [*books, e.book]}
+
+		self._patch(e, fn)
+
+	@policy.register
+	def _book_bought(self, e: Reader.BookBought, processing_event):
+		def fn(doc):
+			if not any(i["book"] == e.book for i in doc["my_list"]):
+				doc["my_list"] = [{"book": e.book, "added_at": e.at}, *doc["my_list"]]
+			bought = doc.get("bought") or []
+			if e.book not in bought:
+				doc["bought"] = [*bought, e.book]
 
 		self._patch(e, fn)
 

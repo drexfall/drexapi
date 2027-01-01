@@ -20,9 +20,10 @@ from datetime import date, datetime, timedelta, timezone
 from uuid import NAMESPACE_URL, uuid5
 
 from application.accounts import get_accounts_app
-from application.bookd import queries, reviews
+from application.bookd import prices, queries, reviews
 from infrastructure.persistence import accounts as accounts_store
 from infrastructure.persistence.bookd import get_catalog_store, get_progress_store, get_reader_store, get_review_store
+from infrastructure.persistence.bookd_market import get_market_store
 from infrastructure.persistence.bookd_social import (
 	get_add_request_store,
 	get_block_store,
@@ -171,6 +172,11 @@ def layout_toggle_enabled() -> bool:
 	"""The admins' switch for the web app's width button, which lets a member widen pages past the
 	centred column (PUT /admin/settings). Off, the default: no button, and every page fits the column."""
 	return bool(get_flag_store().get("layout_toggle_enabled", False))
+
+
+def narration_enabled() -> bool:
+	"""The admins' switch for recorded audiobooks; it lives in queries, which every card goes through."""
+	return queries.narration_enabled()
 
 
 def _check_feed(sub: str | None) -> None:
@@ -844,7 +850,7 @@ def report(viewer: str, kind: str, target: str, reason: str, note: str) -> None:
 	target_sub = None
 	if kind == "book":
 		b = get_catalog_store().book(target)
-		if not b or b.get("disabled"):
+		if not b or (b.get("disabled") and not queries.keeps(get_reader_store().get_by_sub(viewer), b)):
 			raise SocialNotFound("That book isn't here.")
 		# Imported here: studio imports this module.
 		from application.bookd import studio
@@ -879,7 +885,8 @@ def _report_content(r: dict) -> dict | None:
 		if not b:
 			return None
 		by = person(r["target_sub"]) if r.get("target_sub") else {"name": b.get("author") or "Unknown", "username": None, "avatar_url": None}
-		return {"text": f"{b['title']} by {b.get('author', '')}".strip(), "by": by, "removed": bool(b.get("disabled"))}
+		# One its author took out isn't down for everyone while buyers can still open it.
+		return {"text": f"{b['title']} by {b.get('author', '')}".strip(), "by": by, "removed": bool(b.get("disabled")) and not b.get("kept")}
 	if r["kind"] == "snippet":
 		d = get_snippet_store().get(r["target"])
 		return {"text": d["text"], "by": person(d["author"]), "removed": bool(d.get("removed"))} if d else None
@@ -965,13 +972,36 @@ def settings() -> dict:
 		"feed_enabled": feed_enabled(),
 		"comments_enabled": comments_enabled(),
 		"layout_toggle_enabled": layout_toggle_enabled(),
+		"narration_enabled": narration_enabled(),
+		"marketplace_enabled": prices.market_enabled(),
+		"book_price": prices.book_price(),
+		"author_earnings_enabled": prices.earnings_on(),
+		"author_share": prices.author_share(),
+		"view_rate": prices.view_rate(),
+		"payout_min": prices.payout_min(),
 	}
 
 
 def set_settings(
-	*, feed_on: bool | None = None, comments_on: bool | None = None, layout_toggle_on: bool | None = None
+	*, feed_on: bool | None = None, comments_on: bool | None = None, layout_toggle_on: bool | None = None,
+	narration_on: bool | None = None, marketplace_on: bool | None = None, book_price: int | None = None,
+	earnings_on: bool | None = None, author_share: int | None = None, view_rate: int | None = None,
+	payout_min: int | None = None,
 ) -> dict:
-	"""Flip the admins' switches; None leaves one as it is. Each takes effect at once."""
+	"""Flip the admins' switches, set what a book costs and what authors get; None leaves one as it is.
+	Each takes effect at once. Raises prices.PriceInvalid, before anything changes."""
+	amounts = [
+		(value, check, save) for value, check, save in (
+			(book_price, prices.check, prices.set_book_price),
+			(author_share, prices.check_share, prices.set_author_share),
+			(view_rate, prices.check_view_rate, prices.set_view_rate),
+			(payout_min, prices.check_payout_min, prices.set_payout_min),
+		) if value is not None
+	]
+	for value, check, _ in amounts:
+		check(value)
+	for value, _, save in amounts:
+		save(value)
 	flags = get_flag_store()
 	if feed_on is not None:
 		flags.set("feed_enabled", bool(feed_on))
@@ -979,12 +1009,24 @@ def set_settings(
 		flags.set("comments_enabled", bool(comments_on))
 	if layout_toggle_on is not None:
 		flags.set("layout_toggle_enabled", bool(layout_toggle_on))
+	if narration_on is not None:
+		queries.set_narration(bool(narration_on))
+	if marketplace_on is not None:
+		prices.set_market(bool(marketplace_on))
+	if earnings_on is not None:
+		prices.set_earnings(bool(earnings_on))
 	return settings()
 
 
 def features() -> dict:
 	"""The switches the app needs for everyone, signed in or not (GET /features)."""
-	return {"feed_enabled": feed_enabled(), "layout_toggle_enabled": layout_toggle_enabled()}
+	return {
+		"feed_enabled": feed_enabled(),
+		"layout_toggle_enabled": layout_toggle_enabled(),
+		"narration_enabled": narration_enabled(),
+		"marketplace_enabled": prices.market_enabled(),
+		"author_earnings_enabled": prices.earnings_on(),
+	}
 
 
 def is_new_member(reader: dict, hours: int = 24) -> bool:
@@ -1011,8 +1053,8 @@ def erase_member(sub: str) -> None:
 	"""Forget a member's social and family data when they erase their bookd account: their
 	snippets with the comments and reactions on them, their own comments, the reactions they gave
 	(the counts they touched are recounted), follows and blocks both ways, add requests as child
-	or owner, lends, and their family rows. Reports they sent stay without their name, and a
-	suspension stays, so coming back doesn't lift it."""
+	or owner, lends, their cart, and their family rows. Reports they sent stay without their name, a
+	suspension stays, so coming back doesn't lift it, and so do records of what they paid for."""
 	snippets, comments_, likes = get_snippet_store(), get_comment_store(), get_like_store()
 	own = snippets.ids_by_author(sub)
 	comments_.delete_for_snippets(own)
@@ -1029,6 +1071,7 @@ def erase_member(sub: str) -> None:
 	get_shared_book_store().delete_all(sub)
 	get_library_prefs_store().delete(sub)
 	get_lend_store().delete_all(sub)
+	get_market_store().delete_carts(sub)
 	get_report_store().forget_reporter(sub)
 	families = get_family_store()
 	# An owner's family ends, and each member's child flag and switches reset with it.

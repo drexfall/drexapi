@@ -32,9 +32,10 @@ from uuid import uuid4
 import requests
 from PIL import Image, ImageOps, UnidentifiedImageError
 
-from application.bookd import queries, social
+from application.bookd import epub_export, manuscript_export, queries, social
 from application.bookd.visibility import clean_tags, tag_slug
 from domain.bookd import chapter_format
+from domain.bookd import look as look_rules
 from domain.bookd import paper as paper_rules
 from domain.bookd.languages import LANGUAGES
 from infrastructure.bookd.media import imagekit_configured, imagekit_upload, is_imagekit_url
@@ -184,6 +185,13 @@ def _store():
 	return get_manuscript_store()
 
 
+def _planner():
+	"""Versions and word counts follow the text. Imported here: planner imports this module."""
+	from application.bookd import planner
+
+	return planner
+
+
 def _mine(sub: str, mid: str) -> dict:
 	"""The author's own manuscript; someone else's answers as missing, so ids can't be probed."""
 	doc = _store().get(mid)
@@ -329,6 +337,7 @@ def view(doc: dict) -> dict:
 		"tags": doc.get("tags", []),
 		"year": doc.get("year"),
 		"paper": doc.get("paper"),
+		"look": doc.get("look"),
 		"chapters": [
 			{
 				"id": c["id"],
@@ -337,6 +346,7 @@ def view(doc: dict) -> dict:
 				"words": c["words"],
 				"updated_at": c["updated_at"],
 				"paper": c.get("paper"),
+				"look": c.get("look"),
 				"target": c.get("target"),
 			}
 			for i, c in enumerate(doc["chapters"])
@@ -533,6 +543,7 @@ def create(sub: str, title: str, language: str | None = None, chapters: list[dic
 		"year": None,
 		"cover_url": None,
 		"paper": None,
+		"look": None,
 		"images": {},
 		"status": "draft",
 		"slug": None,
@@ -561,7 +572,7 @@ def get(sub: str, mid: str) -> dict:
 
 
 def update_details(sub: str, mid: str, fields: dict) -> dict:
-	"""Only the fields given change: title, description, language, genres, tags, year, paper."""
+	"""Only the fields given change: title, description, language, genres, tags, year, paper, look."""
 	doc = _mine(sub, mid)
 	_editable(doc)
 	if "title" in fields:
@@ -581,6 +592,11 @@ def update_details(sub: str, mid: str, fields: dict) -> dict:
 			doc["paper"] = paper_rules.clean_paper(fields["paper"], lambda url: url in (doc.get("images") or {}))
 		except paper_rules.PaperInvalid as exc:
 			raise StudioInvalid(str(exc)) from exc
+	if "look" in fields:
+		try:
+			doc["look"] = look_rules.clean_look(fields["look"])
+		except look_rules.LookInvalid as exc:
+			raise StudioInvalid(str(exc)) from exc
 	_changed(doc)
 	_store().save(doc)
 	return view(doc)
@@ -594,7 +610,7 @@ def import_chapters(sub: str, mid: str, chapters: list[dict], replace: bool) -> 
 	store = _store()
 	doc = _mine(sub, mid)
 	_editable(doc)
-	old = list(doc["chapters"])
+	old, length = list(doc["chapters"]), doc.get("words", 0)
 	if replace:
 		doc["chapters"], doc["words"] = [], 0
 	new = _prepare_chapters(doc, chapters)
@@ -604,8 +620,10 @@ def import_chapters(sub: str, mid: str, chapters: list[dict], replace: bool) -> 
 	_sum_words(doc)
 	_changed(doc)
 	store.save(doc)
+	_planner().length_changed(doc, length, doc["words"])
 	if replace:
 		for c in old:
+			_planner().chapter_deleted(doc, c, store.get_text(mid, c["id"]))
 			store.delete_text(mid, c["id"])
 	return view(doc)
 
@@ -643,10 +661,12 @@ def get_chapter(sub: str, mid: str, cid: str) -> dict:
 
 
 def save_chapter(
-	sub: str, mid: str, cid: str, title: str | None, paragraphs: list[str] | None, format: list | None = None
+	sub: str, mid: str, cid: str, title: str | None, paragraphs: list[str] | None, format: list | None = None,
+	day: str | None = None, typed: bool = True,
 ) -> dict:
 	"""New paragraphs replace the chapter's text and its formatting: `format` goes with them (None for
-	plain text) and is ignored without them."""
+	plain text) and is ignored without them. `day` is the author's own calendar day, for their count of
+	words written; `typed` False when the text comes from somewhere else, such as an earlier version."""
 	store = _store()
 	doc = _mine(sub, mid)
 	_editable(doc)
@@ -659,6 +679,7 @@ def save_chapter(
 		words = count_words(paragraphs, format)
 		if doc.get("words", 0) - c["words"] + words > BOOK_WORDS_MAX:
 			raise StudioInvalid(f"A book can have up to {BOOK_WORDS_MAX:,} words.")
+		_planner().chapter_saved(doc, c, words, day, typed)
 		store.put_text(mid, cid, paragraphs, format)
 		c["words"] = words
 		_sum_words(doc)
@@ -689,6 +710,24 @@ def set_chapter_paper(sub: str, mid: str, cid: str, paper: dict | None) -> dict:
 	return view(doc)
 
 
+def set_chapter_look(sub: str, mid: str, cid: str, look: dict | None) -> dict:
+	"""The chapter's own fonts and text colour (domain.bookd.look): None to follow the book's."""
+	doc = _mine(sub, mid)
+	_editable(doc)
+	c = doc["chapters"][_chapter_index(doc, cid)]
+	try:
+		own = look_rules.clean_chapter_look(look)
+	except look_rules.LookInvalid as exc:
+		raise StudioInvalid(str(exc)) from exc
+	if own is None:
+		c.pop("look", None)
+	else:
+		c["look"] = own
+	_changed(doc)
+	_store().save(doc)
+	return view(doc)
+
+
 def set_chapter_target(sub: str, mid: str, cid: str, target: int | None) -> dict:
 	"""The words the author means the chapter to reach, for their own progress; None for none.
 	Readers never see it, and it doesn't count as a change to a published book, so it can be set
@@ -710,11 +749,14 @@ def delete_chapter(sub: str, mid: str, cid: str) -> dict:
 	doc = _mine(sub, mid)
 	_editable(doc)
 	i = _chapter_index(doc, cid)
-	doc["chapters"].pop(i)
+	gone, length = doc["chapters"].pop(i), doc.get("words", 0)
 	_sum_words(doc)
 	_changed(doc)
+	# Kept for planner.DELETED_DAYS, in case it was a mistake, before the text goes.
+	_planner().chapter_deleted(doc, gone, store.get_text(mid, cid))
 	store.save(doc)
 	store.delete_text(mid, cid)
+	_planner().length_changed(doc, length, doc["words"])
 	return view(doc)
 
 
@@ -880,6 +922,35 @@ def image_bytes(url: str) -> tuple[bytes, str] | None:
 	return (r.content, kind[0]) if kind else None
 
 
+# --- the whole book at once ---
+
+
+def whole_text(sub: str, mid: str) -> list[dict]:
+	"""Every chapter's text, in order: for finding words across the book."""
+	doc = _mine(sub, mid)
+	store = _store()
+	return [{"id": c["id"], "title": c["title"], **store.get_text(mid, c["id"])} for c in doc["chapters"]]
+
+
+def export(sub: str, mid: str, format: str) -> tuple[bytes, str]:
+	"""The manuscript as it is now, as an "epub", "docx" or "txt": (bytes, file name)."""
+	doc = _mine(sub, mid)
+	store = _store()
+	chapters = [
+		{"idx": i, "title": c["title"], **store.get_text(mid, c["id"])} for i, c in enumerate(doc["chapters"])
+	]
+	author = _author_of(sub)["name"]
+	name = manuscript_export.file_name(doc["title"], format)
+	if format == "epub":
+		year = doc.get("year") or datetime.now(timezone.utc).year
+		rights = f"© {year} {author}. All rights reserved."
+		return epub_export.build({**doc, "slug": mid, "author": author, "rights": rights}, chapters, image=image_bytes), name
+	book = {"title": doc["title"], "author": author, "words": doc.get("words", 0)}
+	if format == "docx":
+		return manuscript_export.docx(book, chapters, image_bytes), name
+	return manuscript_export.text(book, chapters), name
+
+
 # --- review ---
 
 
@@ -912,11 +983,14 @@ def withdraw(sub: str, mid: str) -> dict:
 
 
 def unpublish(sub: str, mid: str) -> dict:
-	"""Take the book out of the catalog. Readers' places and reviews stay, for if it comes back."""
+	"""Take the book out of the catalog. Readers' places and reviews stay, for if it comes back, and
+	whoever bought it can still open it (queries.keeps), unless an admin had switched it off."""
 	doc = _mine(sub, mid)
 	if not doc.get("live") or not doc.get("slug"):
 		raise StudioConflict("not_live", "It isn't published.")
-	get_catalog_store().update_book(doc["slug"], {"disabled": True, "withdrawn_by_author": True})
+	catalog = get_catalog_store()
+	up = not (catalog.book(doc["slug"]) or {}).get("disabled")
+	catalog.update_book(doc["slug"], {"disabled": True, "withdrawn_by_author": True, "kept": up})
 	queries.refresh_books()
 	doc["live"] = False
 	doc["changed_since_publish"] = False
@@ -935,15 +1009,29 @@ def delete(sub: str, mid: str) -> None:
 
 
 def _delete(doc: dict) -> None:
-	if doc.get("slug"):
-		get_catalog_store().delete_book(doc["slug"])
+	"""The published copy goes too, unless someone bought it: then it stays out of the catalog, with its
+	pictures, for them alone (queries.keeps). One an admin switched off goes either way."""
+	slug, keep = doc.get("slug"), False
+	if slug:
+		# Imported here: market imports this module.
+		from application.bookd import market
+
+		catalog = get_catalog_store()
+		book = catalog.book(slug) or {}
+		keep = (not book.get("disabled") or bool(book.get("kept"))) and market.sold(slug)
+		if keep:
+			catalog.update_book(slug, {"disabled": True, "withdrawn_by_author": True, "hidden_with_owner": False, "kept": True})
+		else:
+			catalog.delete_book(slug)
 		queries.refresh_books()
-	_store().delete(doc["id"])
+	_store().delete(doc["id"], pictures=not keep)
+	_planner().book_deleted(doc["id"])
 
 
 def hide_owner(sub: str, hidden: bool) -> None:
 	"""Deactivation takes the member's published books out of the catalog; reactivation brings back
-	the ones it took (not those an admin or the author switched off)."""
+	the ones it took (not those an admin or the author switched off). Meanwhile whoever bought one can
+	still open it (queries.keeps)."""
 	catalog = get_catalog_store()
 	changed = False
 	for doc in _store().by_owner(sub):
@@ -952,19 +1040,21 @@ def hide_owner(sub: str, hidden: bool) -> None:
 		if not book:
 			continue
 		if hidden and not book.get("disabled"):
-			catalog.update_book(slug, {"disabled": True, "hidden_with_owner": True})
+			catalog.update_book(slug, {"disabled": True, "hidden_with_owner": True, "kept": True})
 			changed = True
 		elif not hidden and book.get("hidden_with_owner"):
-			catalog.update_book(slug, {"disabled": False, "hidden_with_owner": False})
+			catalog.update_book(slug, {"disabled": False, "hidden_with_owner": False, "kept": False})
 			changed = True
 	if changed:
 		queries.refresh_books()
 
 
 def erase_owner(sub: str) -> None:
-	"""The member deleted their bookd account: their manuscripts and published books go too."""
+	"""The member deleted their bookd account: their manuscripts and published books go too, but for the
+	copies readers bought (_delete)."""
 	for doc in _store().by_owner(sub):
 		_delete(doc)
+	_planner().author_erased(sub)
 
 
 def owner_of(slug: str) -> str | None:
@@ -1054,6 +1144,7 @@ def approve(mid: str) -> dict:
 		"description": doc["description"],
 		"cover_url": doc.get("cover_url"),
 		"paper": doc.get("paper"),
+		"look": doc.get("look"),
 		"year": year,
 		"genres": doc["genres"],
 		"tags": doc.get("tags") or [],
@@ -1062,9 +1153,9 @@ def approve(mid: str) -> dict:
 		"source": f"author:{mid}",
 		"manuscript": mid,
 		"rights": f"© {year} {author['name']}. All rights reserved.",
-		# A chapter's own paper rides with its entry here; the chapter route sends it with the text.
+		# A chapter's own paper and look ride with its entry here; the chapter route sends them with the text.
 		"chapters": [
-			{"idx": i, "title": c["title"], "words": c["words"], **({"paper": c["paper"]} if c.get("paper") else {})}
+			{"idx": i, "title": c["title"], "words": c["words"], **{k: c[k] for k in ("paper", "look") if c.get(k)}}
 			for i, c in enumerate(doc["chapters"])
 		],
 		"chapter_count": len(chapters),
@@ -1074,6 +1165,7 @@ def approve(mid: str) -> dict:
 		# Approval brings back a book its author unpublished.
 		"disabled": False,
 		"withdrawn_by_author": False,
+		"kept": False,
 		"published_at": (old or {}).get("published_at") or now,
 		"updated_at": now,
 	})

@@ -23,7 +23,7 @@ def year_in_review(sub: str, reader: dict, year: int) -> dict:
 		if not p.get("updated_at", "").startswith(y):
 			continue
 		b = by_slug.get(p["book"])
-		if not b or b.get("disabled"):
+		if not b or (b.get("disabled") and not queries.keeps(reader, b)):
 			continue
 		count = b.get("chapter_count", 0)
 		finished = count > 0 and p["chapter_idx"] >= count - 1

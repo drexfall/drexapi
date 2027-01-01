@@ -8,6 +8,7 @@ from functools import lru_cache
 
 from domain.bookd.chapter_format import pack, unpack
 from domain.bookd.readmodels.store import CatalogStore, ProgressStore, ReaderStore, ReviewStore
+from domain.bookd.tiers import plan_of, stored_ids
 from infrastructure.bookd.chapter_text import ChapterNotFound, ChapterTextStore
 from infrastructure.bookd.media import r2_configured
 from infrastructure.config import Settings, get_settings
@@ -23,9 +24,10 @@ def _now() -> str:
 _HEAVY = ("chapters", "tracks", "description")
 
 
-# Set in the admin panel; an importer re-running must not undo them. Tags count only once an
-# admin has edited them (tags_edited); until then tags_build may replace them.
-_ADMIN_FIELDS = ("disabled", "geo")
+# Set in the admin panel, or by the book's author in the studio (earns, and the price of a book they
+# sell); an importer re-running, or the next version being approved, must not undo them. Tags count
+# only once an admin has edited them (tags_edited); until then tags_build may replace them.
+_ADMIN_FIELDS = ("disabled", "geo", "price", "earns")
 
 
 def _keep_admin_fields(new: dict, old: dict | None) -> dict:
@@ -101,9 +103,25 @@ class InMemoryReaderStore:
 				out[d["created_at"][:10]] = out.get(d["created_at"][:10], 0) + 1
 		return [{"day": k, "n": v} for k, v in sorted(out.items())]
 
+	def anyone_bought(self, book: str) -> bool:
+		"""Whether any member has paid for this book in the Marketplace."""
+		return any(book in (d.get("bought") or []) for d in self._docs.values())
+
 	def page(self, offset: int, limit: int) -> list[dict]:
 		rows = sorted(self._docs.values(), key=lambda d: d["created_at"], reverse=True)
 		return [dict(d) for d in rows[offset : offset + limit]]
+
+	def find_page(
+		self, offset: int, limit: int, subs: list[str] | None = None, tier: str | None = None
+	) -> tuple[list[dict], int]:
+		"""A page of members newest first, and how many match: only `subs`, only on `tier`, when given."""
+		want = set(subs) if subs is not None else None
+		rows = [
+			d for d in self._docs.values()
+			if (want is None or d["sub"] in want) and (tier is None or plan_of(d)[0] == tier)
+		]
+		rows.sort(key=lambda d: d["created_at"], reverse=True)
+		return [dict(d) for d in rows[offset : offset + limit]], len(rows)
 
 	# --- plans v2 migration (application.bookd.migrate_plans) ---
 
@@ -264,8 +282,23 @@ class MongoReaderStore:
 		])
 		return [{"day": r["_id"], "n": r["n"]} for r in rows]
 
+	def anyone_bought(self, book: str) -> bool:
+		return self._coll.find_one({"bought": book}, {"_id": 1}) is not None
+
 	def page(self, offset: int, limit: int) -> list[dict]:
 		return list(self._coll.find({}, _NO_ID).sort("created_at", -1).skip(offset).limit(limit))
+
+	def find_page(
+		self, offset: int, limit: int, subs: list[str] | None = None, tier: str | None = None
+	) -> tuple[list[dict], int]:
+		q: dict = {}
+		if subs is not None:
+			q["sub"] = {"$in": subs}
+		if tier is not None:
+			v2, old = stored_ids(tier)
+			q["$or"] = [{"plan_v": 2, "tier": {"$in": v2}}, {"plan_v": {"$ne": 2}, "tier": {"$in": old}}]
+		rows = self._coll.find(q, _NO_ID).sort("created_at", -1).skip(offset).limit(limit)
+		return list(rows), self._coll.count_documents(q)
 
 	# --- plans v2 migration (application.bookd.migrate_plans) ---
 
@@ -518,6 +551,14 @@ class InMemoryReviewStore:
 			tags,
 		)
 
+	def averages(self) -> dict[str, tuple[float, int]]:
+		"""{book: (mean rating 0-100, how many rated it)} for every rated book, for lists of books."""
+		ratings: dict[str, list[int]] = {}
+		for (_, b), d in self._docs.items():
+			if d.get("rating") is not None:
+				ratings.setdefault(b, []).append(d["rating"])
+		return {b: (round(sum(r) / len(r), 1), len(r)) for b, r in ratings.items()}
+
 	def by_sub(self, sub: str, offset: int, limit: int) -> list[dict]:
 		return self._newest(d for (s, _), d in self._docs.items() if s == sub)[offset : offset + limit]
 
@@ -587,6 +628,14 @@ class MongoReviewStore:
 		with_text = self._coll.count_documents({"book": book, "text": {"$gt": ""}, "hidden": {"$ne": True}})
 		return _summary(ratings, with_text, tags)
 
+	def averages(self) -> dict[str, tuple[float, int]]:
+		"""{book: (mean rating 0-100, how many rated it)} for every rated book, for lists of books."""
+		rows = self._coll.aggregate([
+			{"$match": {"rating": {"$gte": 0}}},
+			{"$group": {"_id": "$book", "sum": {"$sum": "$rating"}, "n": {"$sum": 1}}},
+		])
+		return {r["_id"]: (round(r["sum"] / r["n"], 1), int(r["n"])) for r in rows}
+
 	def by_sub(self, sub: str, offset: int, limit: int) -> list[dict]:
 		return list(self._coll.find({"sub": sub}, _NO_ID).sort("updated_at", -1).skip(offset).limit(limit))
 
@@ -614,7 +663,8 @@ class PaymentStore:
 	"""`bookd_payments`: each Razorpay order that granted a plan, keyed by order id, and each
 	subscription charge, keyed by payment id. confirm() records an order before it grants anything,
 	so the same payment proof can't extend a plan twice. Subscription charges are a record only:
-	their renews_at comes from Razorpay, so applying one twice changes nothing."""
+	their renews_at comes from Razorpay, so applying one twice changes nothing. So are Marketplace
+	orders (kind "books"): bookd_market keeps what was in them."""
 
 	def __init__(self) -> None:
 		# The social collection layer, used as is: it runs the same on Mongo and in memory. This

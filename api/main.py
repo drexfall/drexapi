@@ -8,6 +8,9 @@ from scalar_fastapi import AgentScalarConfig, Theme, add_scalar_reference
 from api.accounts import router as accounts
 from api.admin import router as admin
 from api.bookd import admin as bookd_admin
+from api.bookd import earnings as bookd_earnings
+from api.bookd import market as bookd_market
+from api.bookd import planner as bookd_planner
 from api.bookd import router as bookd
 from api.bookd import social as bookd_social
 from api.bookd import studio as bookd_studio
@@ -44,16 +47,6 @@ def _log_egress_ip() -> None:
 
 _log_egress_ip()
 
-
-def _warm_landing_covers() -> None:
-    """Starts downloading the landing page's covers (application/bookd/landing_covers.py) in the
-    background, so the first visitor after a deploy doesn't wait for them. Never blocks startup."""
-    from application.bookd import landing_covers
-
-    landing_covers.warm()
-
-
-_warm_landing_covers()
 
 app = FastAPI(
     title="drexapi",
@@ -133,9 +126,13 @@ app.include_router(admin.router)
 # bookd (book subscriptions)
 app.include_router(bookd.router)
 app.include_router(bookd_social.router)
+app.include_router(bookd_market.router)
 app.include_router(bookd_admin.router)
 app.include_router(bookd_studio.router)
+app.include_router(bookd_planner.router)
+app.include_router(bookd_earnings.router)
 app.include_router(bookd_studio.admin_router)
+app.include_router(bookd_earnings.admin_router)
 # After CORS, so it runs first: other websites get a 403 before anything else.
 app.middleware("http")(bookd.bookd_origin_guard)
 app.add_exception_handler(bookd.BookdError, bookd.bookd_error_handler)

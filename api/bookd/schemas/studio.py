@@ -5,6 +5,7 @@ from typing import Any, Literal
 from pydantic import Field
 
 from api.bookd.schemas.base import CamelModel
+from api.bookd.schemas.look import Highlight, Ink, Look
 from api.bookd.schemas.paper import Paper, PaperIn
 
 ManuscriptStatus = Literal["draft", "in_review", "changes_requested", "published"]
@@ -53,6 +54,8 @@ class ChapterMeta(CamelModel):
 	updated_at: str
 	# the chapter's own paper; null to follow the book's, kind "plain" for plain pages
 	paper: Paper | None = None
+	# the chapter's own fonts and text colour; null, or a field left null, to follow the book's
+	look: Look | None = None
 	# the words the author means it to reach; null for none. The author's own, never published
 	target: int | None = None
 
@@ -70,6 +73,8 @@ class Manuscript(ManuscriptCard):
 	year: int | None
 	# the page background readers see; null for plain pages
 	paper: Paper | None = None
+	# the fonts and text colour readers see; null for bookd's own
+	look: Look | None = None
 	chapters: list[ChapterMeta]
 	# what's left before it can go to review
 	checklist: list[ChecklistItem]
@@ -140,6 +145,8 @@ class Studio(CamelModel):
 	stats_days: int
 	activity: StudioActivity
 	options: StudioOptions
+	# the author has an Earnings page: authors can earn now, or this one has
+	earnings: bool
 
 
 class InsightPoint(CamelModel):
@@ -217,13 +224,23 @@ class ImageRefIn(CamelModel):
 	h: int | None = None
 
 
+class RunStyleIn(CamelModel):
+	"""How a run of text is set beyond its marks: its colour, the colour behind it, and its size in
+	points, 12 being a paragraph's normal text. One left out is the paragraph's own."""
+	ink: Ink | None = None
+	highlight: Highlight | None = None
+	size: int | None = None
+
+
 class ParagraphFormatIn(CamelModel):
 	"""How one paragraph is set (domain.bookd.chapter_format). marks: [from, to, letters] in UTF-16
-	units; letters from b (bold), i (italic), u (underline), s (strikethrough). kind "image": an
-	illustration, `img` its picture and the paragraph's text its caption."""
+	units; letters from b (bold), i (italic), u (underline), s (strikethrough). styles: [from, to,
+	style] the same way. kind "image": an illustration, `img` its picture and the paragraph's text its
+	caption."""
 	kind: Literal["heading", "subheading", "quote", "bullet", "number", "break", "image"] | None = None
 	center: bool | None = None
 	marks: list[tuple[int, int, str]] | None = Field(default=None, max_length=2000)
+	styles: list[tuple[int, int, RunStyleIn]] | None = Field(default=None, max_length=2000)
 	img: ImageRefIn | None = None
 
 
@@ -254,6 +271,8 @@ class ManuscriptPatch(CamelModel):
 	year: int | None = None
 	# null or kind "plain" for plain pages
 	paper: PaperIn | None = None
+	# all three together: a field left out goes back to bookd's own
+	look: Look | None = None
 
 
 class ImportIn(CamelModel):
@@ -273,11 +292,19 @@ class ChapterPatch(CamelModel):
 	paragraphs: list[str] | None = Field(default=None, max_length=20_000)
 	# goes with paragraphs, replacing the chapter's formatting; null or left out for plain text
 	format: ChapterFormatIn | None = Field(default=None, max_length=20_000)
+	# the author's own date, YYYY-MM-DD, for their count of words written; UTC's when left out
+	day: str | None = Field(default=None, max_length=10)
 
 
 class ChapterPaperIn(CamelModel):
 	"""The chapter's own paper: null to follow the book's, kind "plain" for plain pages."""
 	paper: PaperIn | None = None
+
+
+class ChapterLookIn(CamelModel):
+	"""The chapter's own fonts and text colour, all three together: null, or a field left out, to follow
+	the book's."""
+	look: Look | None = None
 
 
 class ChapterTargetIn(CamelModel):

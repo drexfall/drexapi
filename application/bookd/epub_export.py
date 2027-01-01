@@ -13,6 +13,7 @@ from html import escape
 from uuid import NAMESPACE_URL, uuid5
 
 from domain.bookd.chapter_format import segments
+from domain.bookd.look import HIGHLIGHT_COLORS, INK_COLORS, TEXT_POINTS
 
 _CSS = """body { font-family: serif; line-height: 1.5; margin: 0 5%; }
 h1 { font-size: 1.4em; margin: 2em 0 1em; text-align: center; }
@@ -30,6 +31,22 @@ figure img { max-width: 100%; max-height: 90vh; }
 figcaption, p.caption { font-size: 0.9em; font-style: italic; text-align: center; margin: 0.4em 0 0.8em; }
 .end { margin-top: 3em; text-align: center; font-style: italic; }
 """
+# Text colours that read on any page an e-book app gives the book, as they don't say if it's a light or
+# a dark one: each has a contrast of 4.5 to 1 on white and on black. Black is left as the page's own.
+_INKS = {
+    "grey": "#757575",
+    "brown": "#B55E1E",
+    "red": "#DC3333",
+    "green": "#2E8639",
+    "teal": "#188191",
+    "blue": "#3772DB",
+    "purple": "#A24FCF",
+}
+_CSS += "".join(f".ink-{k} {{ color: {color}; }}\n" for k, color in _INKS.items())
+# A highlight is light everywhere, so its words go dark, whatever the page's are.
+_CSS += ".marked { color: #1B1B1B; }\n"
+_CSS += "".join(f".highlight-{k} {{ background-color: {color}; }}\n" for k, color in HIGHLIGHT_COLORS.items())
+_CSS += "".join(f".marked.ink-{k} {{ color: {color}; }}\n" for k, color in INK_COLORS.items())
 
 
 def _xhtml(title: str, body: str, lang: str) -> str:
@@ -52,15 +69,22 @@ def _paragraph(text: str) -> str:
 _TAGS = {"b": "strong", "i": "em", "u": "u", "s": "s"}
 _BLOCK = {"heading": "h2", "subheading": "h3", "quote": "p", "bullet": "li", "number": "li"}
 _WRAP = {"quote": "blockquote", "bullet": "ul", "number": "ol"}
+# What the style sheet above sets these in, beside the text.
+_EM = {"heading": 1.2, "subheading": 1.05, "image": 0.9}
 
 
-def _inline(text: str, marks: list | None) -> str:
+def _inline(text: str, f: dict) -> str:
     out = []
-    for piece, letters in segments(text, marks):
+    for piece, letters, style in segments(text, f):
         html = "<br/>".join(escape(l) for l in piece.split("\n"))
         for c in letters:
             html = f"<{_TAGS[c]}>{html}</{_TAGS[c]}>"
-        out.append(html)
+        names = ["marked"] if "highlight" in style else []
+        names += [f"{k}-{style[k]}" for k in ("highlight", "ink") if k in style]
+        attrs = f' class="{" ".join(names)}"' if names else ""
+        if "size" in style:
+            attrs += f' style="font-size: {style["size"] / TEXT_POINTS / _EM.get(f.get("kind"), 1):.3g}em"'
+        out.append(f"<span{attrs}>{html}</span>" if attrs else html)
     return "".join(out)
 
 
@@ -72,7 +96,7 @@ _EXT = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}
 def _figure(text: str, f: dict, picture: Picture | None) -> str:
     src = (f.get("img") or {}).get("src")
     href = picture(src) if picture and src else None
-    caption = _inline(text, f.get("marks")) if text else ""
+    caption = _inline(text, f) if text else ""
     if not href:
         # The picture is missing; its caption still says what was there.
         return f'<p class="caption">{caption}</p>' if caption else ""
@@ -102,7 +126,7 @@ def _formatted(paragraphs: list[str], format: list, picture: Picture | None = No
             continue
         tag = _BLOCK.get(kind, "p")
         cls = ' class="center"' if f.get("center") else ""
-        out.append(f"<{tag}{cls}>{_inline(text, f.get('marks'))}</{tag}>")
+        out.append(f"<{tag}{cls}>{_inline(text, f)}</{tag}>")
     if open_tag:
         out.append(f"</{open_tag}>")
     return "\n".join(out)

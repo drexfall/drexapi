@@ -2,7 +2,11 @@ from api.bookd.schemas.admin import (
 	AdminBook,
 	AdminBookPatch,
 	AdminBooks,
+	AdminBookStats,
+	AdminCounts,
+	AdminLog,
 	AdminMember,
+	AdminMemberDetail,
 	AdminMembers,
 	AdminStats,
 	GeoRule,
@@ -29,7 +33,7 @@ from api.bookd.schemas.goodreads import (
 	GoodreadsUnmatched,
 )
 from api.bookd.schemas.hero import Hero
-from api.bookd.schemas.landing import LandingCovers, LandingShelf, LandingStrips, LandingWall
+from api.bookd.schemas.landing import LandingCovers, LandingGenerated, LandingShelf, LandingStrips, LandingWall
 from api.bookd.schemas.library import LibraryGenre, LibraryLanguage, LibraryOptions, LibraryPrefs, LibraryPrefsIn
 from api.bookd.schemas.list_state import ListState
 from api.bookd.schemas.me import Me
@@ -45,6 +49,7 @@ from api.bookd.schemas.privacy_in import PrivacyIn
 from api.bookd.schemas.progress import Progress
 from api.bookd.schemas.progress_in import ProgressIn
 from api.bookd.schemas.rating_summary import RatingSummary, TagSummary
+from api.bookd.schemas.reading import Reading
 from api.bookd.schemas.review import Review, TagRating
 from api.bookd.schemas.review_in import ReviewIn, TagRatingIn
 from api.bookd.schemas.reviewer import Reviewer
@@ -88,7 +93,11 @@ __all__ = [
 	"AdminBook",
 	"AdminBookPatch",
 	"AdminBooks",
+	"AdminBookStats",
+	"AdminCounts",
+	"AdminLog",
 	"AdminMember",
+	"AdminMemberDetail",
 	"AdminMembers",
 	"AdminReport",
 	"AdminReports",
@@ -125,6 +134,7 @@ __all__ = [
 	"Hero",
 	"Lend",
 	"LandingCovers",
+	"LandingGenerated",
 	"LandingShelf",
 	"LandingStrips",
 	"LandingWall",
@@ -162,6 +172,7 @@ __all__ = [
 	"PublicProfile",
 	"RatingSummary",
 	"ReaderSection",
+	"Reading",
 	"ReportIn",
 	"ReportResolveIn",
 	"Review",

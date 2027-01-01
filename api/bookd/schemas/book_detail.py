@@ -18,10 +18,17 @@ class BookDetail(BookCard):
 	likes: int = 0
 	# every chapter opens for the member: in their library, theirs, or lent to them (old builds)
 	unlocked: bool
-	# books adding it uses: 0 when they added it earlier this month, else 1
+	# books adding it uses: 0 when they added it earlier this month or it was bought for them, else 1
 	add_cost: Literal[0, 1] = 1
-	# a family child whose adds wait for the owner: needed (not asked yet) or pending (asked)
-	approval: Literal["needed", "pending"] | None = None
+	# someone paid for it in the Marketplace, for this member to keep
+	bought: bool = False
+	# its author took it out of the catalog, and only whoever bought it can still open it
+	kept: bool = False
+	# they have to ask before they add it: needed (not asked yet) or pending (asked). off: they can't ask
+	# either, so whoever runs their group adds it
+	approval: Literal["needed", "pending", "off"] | None = None
+	# what it costs in the Marketplace, in paise; null while that's off
+	price: int | None = None
 	# Duo and Family: the member can share this book with their group (it's in their Library)
 	shareable: bool = False
 	# they share it

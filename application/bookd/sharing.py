@@ -13,6 +13,15 @@ In a Family, the owner can mark a member who hasn't confirmed they're 18 or over
 switch per child whether the books they add wait for the owner's approval. Children have no feed. A
 child can't leave a family; the owner removes them.
 
+With the Marketplace on (prices.market_enabled), everyone in a group has a rank, each with what the one
+below it may do and more:
+- member: gets books the way the admin chose for all members (MEMBER_BOOKS). By default they ask
+  first, so nobody can use up the books everyone shares.
+- manager: adds books without asking, answers members' asks, and gets books for members.
+- admin, the owner, who pays for the plan: picks the managers, chooses how members get books, gets
+  books for anyone, and keeps the invite code, the child accounts and who is in the group.
+With it off there are no managers and members add books by themselves.
+
 Lends: nobody can make or claim a new one. Lends already claimed keep their book open until they
 expire (lent_to).
 """
@@ -21,7 +30,7 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 
-from application.bookd import plans, queries
+from application.bookd import plans, prices, queries
 from application.bookd.social import CHILD_DEFAULTS, controls_of, member_id, person
 from domain.bookd.tiers import FAMILY_REJOIN_DAYS, FAMILY_SEATS, TIERS, duo_of, plan_of, seats_of
 from infrastructure.persistence.bookd import get_catalog_store, get_reader_store
@@ -36,10 +45,16 @@ from infrastructure.persistence.bookd_social import (
 # Invite codes: no 0/O or 1/I/L, so they read aloud and type cleanly.
 _CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
 CODE_LENGTH = 8
-# A child's ask for a book lapses after this many days without an answer.
+# An ask for a book lapses after this many days without an answer.
 REQUEST_DAYS = 30
-# Books a child may ask for in a day.
+# Books a member may ask for in a day.
 REQUESTS_PER_DAY = 30
+
+Rank = Literal["admin", "manager", "member"]
+# How a group's members get its books: they ask and someone who runs the group says yes, they add them
+# by themselves, or neither, and whoever runs the group adds books for them.
+MemberBooks = Literal["ask", "add", "off"]
+MEMBER_BOOKS: tuple[MemberBooks, ...] = ("ask", "add", "off")
 
 
 class SharingRefused(Exception):
@@ -160,11 +175,72 @@ def why_not_group(owner: str, seats: int, adults_only: bool, child_controls: boo
 	return None
 
 
+# --- ranks ---
+
+
+def rank_of(m: dict) -> Rank:
+	"""The rank of someone in another person's group, from their membership. A child is always a member."""
+	manager = m.get("role") == "manager" and controls_of(m) is None and prices.market_enabled()
+	return "manager" if manager else "member"
+
+
+def standing(sub: str, reader: dict | None) -> tuple[str | None, Rank | None]:
+	"""(the owner of the group `sub` is in, their rank there), or (None, None) outside one."""
+	if _is_payer(reader):
+		return sub, "admin"
+	m = get_family_store().membership(sub)
+	return (m["family"], rank_of(m)) if m and m.get("family") else (None, None)
+
+
+def _run_by(sub: str, reader: dict) -> str:
+	"""The owner of the group `sub` runs, as its admin or a manager."""
+	owner, rank = standing(sub, reader)
+	if owner is None or rank == "member":
+		raise SharingRefused("not_owner", "Only someone who runs the group can do that.")
+	return owner
+
+
+def member_books(owner: str) -> MemberBooks:
+	"""How `owner`'s members get books: as the owner chose, "ask" until they choose."""
+	how = (get_family_store().family(owner) or {}).get("member_books")
+	return how if how in MEMBER_BOOKS else "ask"
+
+
+def _rule(m: dict | None, reader: dict | None = None, e: plans.Effective | None = None) -> MemberBooks:
+	"""How the member with membership `m` gets a book they don't pay for. A child whose owner approves
+	their books asks, unless the group's members can't ask at all."""
+	if not m or not m.get("family"):
+		return "add"
+	controls = controls_of(m)
+	how: MemberBooks = "add"
+	if prices.market_enabled() and rank_of(m) == "member":
+		e = e or plans.effective(reader or get_reader_store().get_by_sub(m["sub"]))
+		# When the group's plan runs out its members are on plans of their own, with books of their own.
+		if e and e.via_family and e.pooled:
+			how = member_books(m["family"])
+	return "ask" if how == "add" and controls and controls["approve_adds"] else how
+
+
+def gets_for(sub: str, reader: dict) -> list[dict]:
+	"""The memberships of everyone `sub` may get books for, besides themselves, while the group's plan
+	runs: an admin for the whole group, a manager for its members."""
+	owner, rank = standing(sub, reader)
+	if owner is None or rank == "member":
+		return []
+	if not plans.group_active(reader if owner == sub else get_reader_store().get_by_sub(owner)):
+		return []
+	return [
+		m for m in get_family_store().members(owner)
+		if m["sub"] != sub and (rank == "admin" or rank_of(m) == "member")
+	]
+
+
 def _member_doc(m: dict, adults: set[str]) -> dict:
 	controls = controls_of(m)
 	return {
 		"id": member_id(m["sub"]),
 		**person(m["sub"]),
+		"role": rank_of(m),
 		"joined_at": m["joined_at"],
 		"child": controls is not None,
 		"controls": controls,
@@ -174,9 +250,10 @@ def _member_doc(m: dict, adults: set[str]) -> dict:
 
 
 def family(sub: str, reader: dict) -> dict:
-	"""The member's family: as its owner (code, members, seats, waiting requests), as a member,
-	or none."""
+	"""The member's family: as its owner (code, members, seats, waiting requests), as a manager (the
+	members under them and waiting requests), as a member, or none."""
 	store = get_family_store()
+	market = prices.market_enabled()
 	if _is_payer(reader):
 		fam = _ensure_code(sub)
 		members = store.members(sub)
@@ -191,11 +268,15 @@ def family(sub: str, reader: dict) -> dict:
 			"owner": person(sub),
 			"members": [_member_doc(m, adults) for m in members],
 			"joined_at": None,
-			"requests": get_add_request_store().count_pending(sub, _ago(REQUEST_DAYS)),
+			"requests": len(_asks(sub)),
+			"rank": "admin",
+			"member_books": member_books(sub) if market else None,
 		}
 	m = store.membership(sub)
 	if m and m.get("family"):
 		owner_doc = get_reader_store().get_by_sub(m["family"])
+		manager = rank_of(m) == "manager"
+		under = [x for x in store.members(m["family"]) if rank_of(x) == "member"] if manager else []
 		return {
 			"role": "member",
 			"kind": _kind(owner_doc),
@@ -203,28 +284,34 @@ def family(sub: str, reader: dict) -> dict:
 			"code": None,
 			"seats": seats_of(owner_doc),
 			"owner": person(m["family"]),
-			"members": [],
+			# Who confirmed they're 18 is the owner's to see.
+			"members": [_member_doc(x, set()) for x in under],
 			"joined_at": m["joined_at"],
-			"requests": 0,
+			"requests": len(_asks(m["family"])) if manager else 0,
+			"rank": rank_of(m),
+			"member_books": member_books(m["family"]) if market else None,
 		}
 	return {
 		"role": "none", "kind": "family", "active": False, "code": None, "seats": FAMILY_SEATS, "owner": None, "members": [],
-		"joined_at": None, "requests": 0,
+		"joined_at": None, "requests": 0, "rank": None, "member_books": None,
 	}
 
 
-def member_state(sub: str) -> dict:
-	"""{"role": "owner" | "member" | "none", "child": bool, "controls": {feed, post,
-	approve_adds} | None} for /me and the routes that refuse children. controls only for a child."""
+def member_state(sub: str, e: plans.Effective | None = None) -> dict:
+	"""{"role": "owner" | "member" | "none", "rank", "books" (MemberBooks: how they get books they
+	don't pay for), "child": bool, "controls": {feed, post, approve_adds} | None} for /me and the
+	routes that refuse children. controls only for a child."""
 	m = get_family_store().membership(sub)
 	controls = controls_of(m)
-	if _is_payer(get_reader_store().get_by_sub(sub)):
-		role = "owner"
+	reader = get_reader_store().get_by_sub(sub)
+	rank: Rank | None = None
+	if _is_payer(reader):
+		role, rank = "owner", "admin"
 	elif m and m.get("family"):
-		role = "member"
+		role, rank = "member", rank_of(m)
 	else:
 		role = "none"
-	return {"role": role, "child": controls is not None, "controls": controls}
+	return {"role": role, "rank": rank, "books": _rule(m, reader, e), "child": controls is not None, "controls": controls}
 
 
 def can_drop_family(owner_sub: str) -> bool:
@@ -286,6 +373,7 @@ def leave(sub: str, reader: dict) -> dict:
 	if controls_of(get_family_store().membership(sub)) is not None:
 		raise SharingRefused("child", "Ask the family's owner to remove you.")
 	get_family_store().leave(sub)
+	get_add_request_store().drop_pending(sub)
 	return family(sub, reader)
 
 
@@ -313,11 +401,12 @@ def update_member(
 	feed: bool | None = None,
 	post: bool | None = None,
 	approve_adds: bool | None = None,
+	role: str | None = None,
 ) -> dict:
-	"""PATCH /me/family/members/{mid}: mark or unmark a child, and set whether a child's adds wait
-	for approval. Children have no feed, so feed and post can't be turned on. Marking someone a child
-	starts approval on, ends all their follows and hides what they posted. Only a Family has child
-	accounts."""
+	"""PATCH /me/family/members/{mid}: mark or unmark a child, set whether a child's adds wait for
+	approval, and make someone a manager or a member. Children have no feed, so feed and post can't be
+	turned on, and can't be managers. Marking someone a child starts approval on, ends all their
+	follows and hides what they posted. Only a Family has child accounts."""
 	if mid == member_id(owner):
 		raise SharingRefused("own_row", "You can't change these for yourself.", 400)
 	hit = _find_member(owner, reader, mid)
@@ -334,6 +423,7 @@ def update_member(
 				"adult", "Only someone who hasn't confirmed they're 18 or over can be a child account.", 409
 			)
 		controls = dict(CHILD_DEFAULTS)
+		store.set_role(sub, None)
 		# No feed for children: every follow either way ends.
 		get_follow_store().end_outside(sub, [])
 	elif child is False and controls is not None:
@@ -346,7 +436,35 @@ def update_member(
 		controls.update(switches)
 		if switches.get("approve_adds") is False:
 			requests.drop_pending(sub)
+	if role is not None:
+		_check_market()
+		if role == "manager" and controls is not None:
+			raise SharingRefused("child", "A child account can't be a manager.", 409)
+		store.set_role(sub, "manager" if role == "manager" else None)
+		if role == "manager":
+			# They add books by themselves from now on.
+			requests.drop_pending(sub)
 	store.set_child(sub, controls is not None, controls)
+	return family(owner, reader)
+
+
+def _check_market() -> None:
+	if not prices.market_enabled():
+		raise SharingRefused("market_off", "The Marketplace is closed for now.", 409)
+
+
+def set_member_books(owner: str, reader: dict, how: MemberBooks) -> dict:
+	"""PATCH /me/family: how the group's members get books, for its admin to choose. Asks that nobody
+	has to answer anymore go."""
+	if not _is_payer(reader):
+		raise SharingRefused("not_owner", "Only the family's owner can do that.")
+	_check_market()
+	_ensure_code(owner)
+	store = get_family_store()
+	store.set_member_books(owner, how)
+	for m in store.members(owner):
+		if _rule(m) != "ask":
+			get_add_request_store().drop_pending(m["sub"])
 	return family(owner, reader)
 
 
@@ -362,28 +480,40 @@ def _waiting(r: dict | None) -> bool:
 	return bool(r) and r["status"] == "pending" and r["created_at"] >= _ago(REQUEST_DAYS)  # type: ignore[index]
 
 
-def add_needs_approval(sub: str) -> bool:
-	"""A child whose books wait for the owner's approval."""
-	controls = controls_of(get_family_store().membership(sub))
-	return bool(controls and controls["approve_adds"])
+def add_rule(sub: str) -> MemberBooks:
+	"""How `sub` gets a book they don't pay for."""
+	return _rule(get_family_store().membership(sub))
 
 
-def approval_for(sub: str, slug: str) -> Literal["needed", "pending"] | None:
-	"""For a child whose adds need approval: "pending" while an ask for this book waits, else
-	"needed". None for everyone else."""
-	if not add_needs_approval(sub):
+def approval_for(
+	sub: str, slug: str, reader: dict | None = None, e: plans.Effective | None = None
+) -> Literal["needed", "pending", "off"] | None:
+	"""What stops the member adding `slug` by themselves: they have to ask ("needed", or "pending" while
+	their ask waits), or they can't even ask ("off"). None: nothing does. A book bought for them is
+	theirs, and so, but for a child, is one they added earlier this month: it costs the group nothing."""
+	m = get_family_store().membership(sub)
+	rule = _rule(m, reader, e)
+	if rule == "add":
 		return None
+	reader = reader or get_reader_store().get_by_sub(sub) or {}
+	if slug in queries.bought(reader) or (controls_of(m) is None and slug in queries.adds_this_month(reader)):
+		return None
+	if rule == "off":
+		return "off"
 	return "pending" if _waiting(get_add_request_store().get(sub, slug)) else "needed"
 
 
 def request_add(sub: str, slug: str) -> dict:
-	"""Ask the family's owner to add `slug` to a child's Library. Asking again while it waits
-	changes nothing. Raises SharingRefused: not_child (their adds don't need approval),
-	rate_limited (REQUESTS_PER_DAY books asked in a day, 429)."""
+	"""Ask whoever runs the member's group to add `slug` to their Library. Asking again while it waits
+	changes nothing. Raises SharingRefused: not_child (they add books by themselves), ask_off (the
+	group's members can't ask), rate_limited (REQUESTS_PER_DAY books asked in a day, 429)."""
 	m = get_family_store().membership(sub)
-	controls = controls_of(m)
-	if not controls or not controls["approve_adds"]:
+	rule = _rule(m)
+	if rule == "add":
 		raise SharingRefused("not_child", "You can add books yourself.", 409)
+	if rule == "off":
+		owner = m["family"]  # type: ignore[index]
+		raise SharingRefused("ask_off", f"{person(owner)['name']} picks the books for this {_group_name(owner)}.")
 	store = get_add_request_store()
 	r = store.get(sub, slug)
 	if not _waiting(r):
@@ -393,30 +523,54 @@ def request_add(sub: str, slug: str) -> dict:
 	return {"id": _request_id(sub, slug), "book": slug, "status": "pending", "created_at": r["created_at"]}  # type: ignore[index]
 
 
-def add_requests(owner: str, reader: dict) -> dict:
-	"""The owner's waiting asks, newest first: from members who are still children, for books still
-	in the catalog. Empty for anyone who doesn't own a family."""
-	if not _is_payer(reader):
-		return {"requests": []}
-	members = {m["sub"]: m for m in get_family_store().members(owner)}
+def _asks(owner: str) -> list[dict]:
+	"""The group's waiting asks, newest first: from people still in it who still have to ask, for
+	books still in the catalog."""
+	rows = get_add_request_store().pending(owner, _ago(REQUEST_DAYS))
+	if not rows:
+		return []
+	who = {r["child"] for r in rows}
+	asking = {m["sub"] for m in get_family_store().members(owner) if m["sub"] in who and _rule(m) == "ask"}
 	by_slug = queries._books_by_slug()
-	out = []
-	for r in get_add_request_store().pending(owner, _ago(REQUEST_DAYS)):
-		b = by_slug.get(r["book"])
-		if controls_of(members.get(r["child"])) is None or not b or b.get("disabled"):
-			continue
-		out.append({
+	return [
+		r for r in rows
+		if r["child"] in asking and r["book"] in by_slug and not by_slug[r["book"]].get("disabled")
+	]
+
+
+def add_requests(sub: str, reader: dict) -> dict:
+	"""The asks waiting on `sub`, newest first, as the admin or a manager of their group. Empty for
+	anyone else."""
+	owner, rank = standing(sub, reader)
+	if owner is None or rank == "member":
+		return {"requests": []}
+	by_slug = queries._books_by_slug()
+	usual = prices.book_price() if prices.market_enabled() else None
+	return {"requests": [
+		{
 			"id": _request_id(r["child"], r["book"]),
 			"child": {"id": member_id(r["child"]), **person(r["child"])},
-			"book": queries.card(b),
+			"book": queries.card(by_slug[r["book"]]),
+			"price": None if usual is None else prices.price_of(by_slug[r["book"]], usual),
 			"created_at": r["created_at"],
-		})
-	return {"requests": out}
+		}
+		for r in _asks(owner)
+	]}
 
 
-def _find_request(owner: str, reader: dict, rid: str) -> dict:
-	if not _is_payer(reader):
-		raise SharingRefused("not_owner", "Only the family's owner can do that.")
+def asked(sub: str, slugs: list[str]) -> set[str]:
+	"""Which of these books the member asked for and still waits on."""
+	return get_add_request_store().asked_by(sub, slugs, _ago(REQUEST_DAYS))
+
+
+def settle_request(sub: str, slug: str) -> None:
+	"""`sub` got `slug` some other way than their ask being approved, so nobody has to answer it."""
+	store = get_add_request_store()
+	if _waiting(store.get(sub, slug)):
+		store.decide(sub, slug, "approved")
+
+
+def _find_request(owner: str, rid: str) -> dict:
 	hit = next(
 		(r for r in get_add_request_store().pending(owner, _ago(REQUEST_DAYS)) if _request_id(r["child"], r["book"]) == rid),
 		None,
@@ -426,18 +580,19 @@ def _find_request(owner: str, reader: dict, rid: str) -> dict:
 	return hit
 
 
-def approve_request(owner: str, reader: dict, rid: str) -> dict:
-	"""Add the book to the child's Library, spending one of the child's books this month. Returns
-	what's left to answer."""
+def approve_request(sub: str, reader: dict, rid: str) -> dict:
+	"""Add the book to the Library of whoever asked, using one of the month's books. Returns what's
+	left to answer. For the admin and managers."""
 	from application.bookd.service import get_bookd_app
 	from domain.bookd.aggregate import QuotaReached
 
-	r = _find_request(owner, reader, rid)
+	owner = _run_by(sub, reader)
+	r = _find_request(owner, rid)
 	store = get_add_request_store()
 	m = get_family_store().membership(r["child"])
-	if not m or m.get("family") != owner or controls_of(m) is None:
+	if not m or m.get("family") != owner or _rule(m) == "add":
 		store.drop_pending(r["child"])
-		raise SharingRefused("not_child", "They aren't a child in your family anymore.", 409)
+		raise SharingRefused("not_child", "They don't need to ask you anymore.", 409)
 	b = get_catalog_store().book(r["book"])
 	if not b or b.get("disabled"):
 		store.decide(r["child"], r["book"], "denied")
@@ -445,16 +600,15 @@ def approve_request(owner: str, reader: dict, rid: str) -> dict:
 	try:
 		get_bookd_app().add_to_list(r["child"], r["book"])
 	except QuotaReached:
-		name = person(r["child"])["name"]
-		raise SharingRefused("limit_reached", f"{name} has no books left this month.", 409)
+		raise SharingRefused("limit_reached", "There are no books left this month.", 409)
 	store.decide(r["child"], r["book"], "approved")
-	return add_requests(owner, reader)
+	return add_requests(sub, reader)
 
 
-def deny_request(owner: str, reader: dict, rid: str) -> dict:
-	r = _find_request(owner, reader, rid)
+def deny_request(sub: str, reader: dict, rid: str) -> dict:
+	r = _find_request(_run_by(sub, reader), rid)
 	get_add_request_store().decide(r["child"], r["book"], "denied")
-	return add_requests(owner, reader)
+	return add_requests(sub, reader)
 
 
 # --- shared books (Duo and Family) ---

@@ -277,12 +277,33 @@ class SocialSettings(CamelModel):
 	comments_enabled: bool
 	# on: the web app's nav shows the width button (pages in the centred column, or the window's full width)
 	layout_toggle_enabled: bool
+	# off (the default): no recorded audiobooks for anyone; read-aloud stays
+	narration_enabled: bool
+	# off (the default): no Marketplace, no prices, and no managers or asking first in a Duo or Family
+	marketplace_enabled: bool
+	# what a book without a price of its own costs in the Marketplace, in paise
+	book_price: int
+	# off (the default): no author's book earns, and none is for sale
+	author_earnings_enabled: bool
+	# an author's part of a sale, in percent
+	author_share: int
+	# what a view pays the author of a book that's paid by the view, in paise
+	view_rate: int
+	# what an author has to be owed before they're on the list to pay, in paise
+	payout_min: int
 
 
 class SocialSettingsIn(CamelModel):
 	feed_enabled: bool | None = None
 	comments_enabled: bool | None = None
 	layout_toggle_enabled: bool | None = None
+	narration_enabled: bool | None = None
+	marketplace_enabled: bool | None = None
+	book_price: int | None = None
+	author_earnings_enabled: bool | None = None
+	author_share: int | None = None
+	view_rate: int | None = None
+	payout_min: int | None = None
 
 
 class Features(CamelModel):
@@ -290,6 +311,12 @@ class Features(CamelModel):
 	feed_enabled: bool
 	# off by default: no width button, and every page fits the centred column
 	layout_toggle_enabled: bool
+	# off by default: books come without their recorded audiobooks
+	narration_enabled: bool
+	# off by default: no Marketplace
+	marketplace_enabled: bool
+	# off by default: authors can't earn from their books
+	author_earnings_enabled: bool
 
 
 # --- year in review ---

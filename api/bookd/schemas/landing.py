@@ -3,7 +3,7 @@ from api.bookd.schemas.book_card import BookCard
 
 
 class LandingWall(CamelModel):
-	# Under /bookd, like every URL here.
+	# On ImageKit, like every URL here.
 	url: str
 	cols: int
 	rows: int
@@ -40,3 +40,15 @@ class LandingCovers(CamelModel):
 	wall: LandingWall
 	strips: LandingStrips
 	shelf: LandingShelf
+
+
+class LandingGenerated(CamelModel):
+	"""POST /landing/generate, for the weekly job."""
+
+	version: str
+	# false: the same covers as last time, so nothing was uploaded
+	changed: bool
+	# covers on the pictures, and how many more were wanted but didn't download
+	covers: int
+	missing: int
+	generated_at: str

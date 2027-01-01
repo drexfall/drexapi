@@ -1,25 +1,24 @@
 """The landing page's covers as a few pictures, so a visitor's browser loads those instead of checking
-and placing dozens of covers one by one. GET /bookd/landing/covers lists them:
+and placing dozens of covers one by one:
 
 - the wall: covers in rows behind the closing questions, which the app tilts and washes out;
 - the strips: one row of covers each, soft, for the rows that run above and below the tour's shelf;
 - the shelf: the tour's own row, sharp. Its covers press and come in one at a time, so the app shows
   each in a window of its own onto this one picture.
 
+generate() makes them: it downloads the covers, draws the pictures, uploads them to ImageKit and
+saves where they are (bookd_landing). A weekly job calls it through POST /bookd/landing/generate.
+Visitors never set off any of that: GET /bookd/landing/covers only reads what was saved, and the
+pictures come from ImageKit. Until the first generate() there are none and the page does without.
+
 The covers are those of books shown everywhere (not switched off, no country rule) whose picture
-downloads. Every picture has see-through gaps, so the page's ground shows through in either theme.
-The app sizes the pictures from the layouts the list gives, so they can change here alone.
+downloads. One thing besides the weekly job makes the pictures again: a book on them that has since
+been switched off or limited by country, so its cover doesn't stay up until the next week.
 
-Covers are downloaded in the background, never while a request waits: once when the server starts
-(warm), and again once a week (REFRESH_S) so new books get on. A book on the pictures that is
-switched off or limited by country comes off at once: the pictures are made again from the covers
-already kept, less that book's. A book with a new cover sets off a download. The covers stay in
-memory (small), and so do the pictures made from them, each made the first time it's asked for (the
-tour's set right after each download). A restart starts afresh.
-
-A picture URL carries the version of the covers it shows. The set before the current one is kept for
-an hour, so a page that listed it still gets matching pictures; an older version gets a 404 "stale"
-and the app asks for the list again.
+Every picture has see-through gaps, so the page's ground shows through in either theme. The app
+sizes the pictures from the layouts the list gives, so they can change here alone. A picture's file
+name carries the version of the covers it shows, so the picture at a URL never changes and a page
+that listed the set before still gets matching ones.
 """
 
 import hashlib
@@ -27,15 +26,16 @@ import io
 import logging
 import threading
 import time
-from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, wait
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
+from datetime import datetime, timezone
 
 import requests
 from PIL import Image, ImageFilter, ImageOps
 
 from application.bookd import queries
-from infrastructure.bookd.media import is_imagekit_url
+from infrastructure.bookd.media import imagekit_configured, imagekit_upload, is_imagekit_url
+from infrastructure.persistence.bookd_ops import get_landing_store
 
 log = logging.getLogger(__name__)
 
@@ -74,52 +74,43 @@ STRIP_BLUR = 2
 SHELF = Layout(400, 568, 10)
 SHELF_COVERS = 18
 
-# The landing tour's own book (the app's components/landing-samples.json): the only book the strips
-# and the shelf will leave out. Any other `leave` is ignored, so nobody can make the server draw
-# picture after picture by naming books.
+# The landing tour's own book (the app's components/landing-samples.json): already on the page, so the
+# strips and the shelf leave it out. The wall keeps it.
 TOUR_BOOKS = frozenset({"pride-and-prejudice"})
 
 # Part of every version: bump it whenever the drawing changes (_wall, _strip, _shelf, _fitter, the
-# orders or the WebP settings), so browsers holding the old pictures for good fetch the new ones.
+# orders or the WebP settings), so the next generate() uploads new pictures.
 RENDER_REVISION = 1
 _QUALITY = {"wall": 65, "strip": 70, "shelf": 82}
+FOLDER = "/bookd/landing"
 
-# How long the covers and pictures are kept before they are downloaded and made again.
-REFRESH_S = 7 * 24 * 60 * 60
-
-# Covers are kept this wide: as wide as the largest picture's covers.
+# Covers are kept this wide while drawing: as wide as the largest picture's covers.
 _SOURCE_WIDTH = 400
 _TIMEOUT = (5, 20)
 # One cover's whole download, however slowly its host sends it.
 _COVER_DEADLINE_S = 30
-# A download of every cover gives up after this long; covers not in by then count as missing.
-_DOWNLOAD_ALL_S = 45
+# Each of the two tries at the covers gives up after this long; covers not in by then are missing.
+_DOWNLOAD_ALL_S = 30
 _COVER_BYTES_MAX = 15 * 1024 * 1024
 _PIXELS_MAX = 50_000_000
 _AGENT = {"User-Agent": "bookd-landing-covers/1.0"}
-# After a download that missed covers, try once more after this long, in case they were only slow.
-_RETRY_MISSING_S = 600
-# After a download that failed or got no cover at all, wait this long before the next.
-_RETRY_FAILED_S = 120
-# A download that misses many more covers than the set it would replace is kept back, and tried
-# again this long after, this many times; then it's taken as it is.
-_RETRY_SHORT_S = 600
-_SHORT_TRIES = 6
-# A request that finds no covers yet waits this long for a download under way, well inside the
-# app's own 20 s limit; then it gets "not ready" and the app asks again.
-_FIRST_WAIT_S = 3.0
-# The set before the current one is kept this long, for pictures asked for by its version.
-_PREVIOUS_S = 60 * 60
-# Pictures kept at once: the current set's and the one before's, for both kinds of `leave`.
-_PICTURES_KEPT = 40
+_UPLOAD_TRIES = 3
+# The saved list is read from the store at most this often.
+_SAVED_TTL_S = 60
+# After a book is taken down, wait this long between tries at pictures without it.
+_TAKEDOWN_RETRY_S = 600
 
 
-class NotReady(Exception):
-	"""No covers yet: the first download is under way, or will be tried again soon."""
+class Busy(Exception):
+	"""The pictures are being made right now."""
 
 
-class Stale(Exception):
-	"""A picture asked for by a version that is gone."""
+class NoImageKit(Exception):
+	"""ImageKit isn't configured, so there is nowhere to put the pictures."""
+
+
+class TooFewCovers(Exception):
+	"""Most covers didn't download. What was saved before stays."""
 
 
 @dataclass(frozen=True)
@@ -129,35 +120,10 @@ class Cover:
 	data: bytes
 
 
-@dataclass(frozen=True)
-class Covers:
-	"""The covers that downloaded, in wall order. `version` comes from the covers themselves (and the
-	drawing), so a download that brings the same covers keeps the pictures and their URLs."""
-
-	covers: tuple[Cover, ...]
-	version: str
-	built_at: float
-	missing: int
-	# Whether this download was the second try for covers the one before missed.
-	second_try: bool = False
-
-
-_lock = threading.Lock()
-_current: Covers | None = None
-_previous: Covers | None = None
-_previous_until = 0.0
-_downloading = False
-# Set whenever no download is running: requests with no covers yet wait on it.
-_idle = threading.Event()
-_idle.set()
-# No download starts before this (time.time()): set after one fails or comes back short.
-_next_try = 0.0
-_short_tries = 0
-# Long-lived, so a refresh doesn't leave a pool behind; each download ends by _COVER_DEADLINE_S.
-_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="landing-cover")
-
-_pictures_lock = threading.Lock()
-_pictures: "OrderedDict[tuple[str, str, str], bytes]" = OrderedDict()
+# Held while the pictures are made.
+_making = threading.Lock()
+_saved_cache: tuple[float, dict | None] | None = None
+_takedown_after = 0.0
 
 
 # --- which books, and their covers ---
@@ -178,10 +144,11 @@ def _picks(books: list[dict]) -> list[dict]:
 	return books[:MAX_BOOKS]
 
 
-def _version(covers: tuple[Cover, ...]) -> str:
+def _version(covers: list[Cover]) -> str:
+	"""From the covers themselves and the drawing, so the same covers keep the same pictures."""
 	drawing = (
 		f"r{RENDER_REVISION}|{_QUALITY}|{WALL}{WALL_COLS}x{WALL_ROWS}/{WALL_SHIFT}"
-		f"|{STRIP}{STRIP_COVERS}x{STRIPS}/{STRIP_STEP}/{STRIP_BLUR}|{SHELF}{SHELF_COVERS}"
+		f"|{STRIP}{STRIP_COVERS}x{STRIPS}/{STRIP_STEP}/{STRIP_BLUR}|{SHELF}{SHELF_COVERS}|{sorted(TOUR_BOOKS)}"
 	)
 	h = hashlib.sha256(drawing.encode())
 	for x in covers:
@@ -227,199 +194,37 @@ def _download(url: str) -> bytes | None:
 		return None
 
 
-def _download_all(books: list[dict], second_try: bool) -> Covers:
-	started = time.monotonic()
-	futures = [_pool.submit(_download, b["cover_url"]) for b in books]
-	wait(futures, timeout=_DOWNLOAD_ALL_S)
-	got = []
-	for f in futures:
-		if not f.done():
-			f.cancel()
-		got.append(f.result() if f.done() and not f.cancelled() and f.exception() is None else None)
-	covers = tuple(Cover(b, d) for b, d in zip(books, got) if d is not None)
-	missing = len(books) - len(covers)
-	log.info("landing covers: %d of %d downloaded in %.1f s", len(covers), len(books), time.monotonic() - started)
-	return Covers(covers, _version(covers), time.time(), missing, second_try)
-
-
-# --- keeping the current set ---
-
-
-def _gone(c: Covers, showable: list[dict]) -> set[str]:
-	"""Books on the pictures that may no longer be shown (switched off, limited by country, taken out)."""
-	now = {b["slug"] for b in showable}
-	return {x.book["slug"] for x in c.covers if x.book["slug"] not in now}
-
-
-def _less(c: Covers, slugs: set[str]) -> Covers:
-	"""The same covers less those books', as a set of its own."""
-	kept = tuple(x for x in c.covers if x.book["slug"] not in slugs)
-	return replace(c, covers=kept, version=_version(kept))
-
-
-def _recovered(c: Covers, showable: list[dict]) -> bool:
-	"""Whether a book on the pictures has a new cover since."""
-	now = {b["slug"]: b["cover_url"] for b in showable}
-	return any(now.get(x.book["slug"], x.book["cover_url"]) != x.book["cover_url"] for x in c.covers)
-
-
-def _due(c: Covers | None, showable: list[dict]) -> str | None:
-	"""Why the covers should be downloaded again, or None."""
-	if c is None or not c.covers:
-		return "first"
-	age = time.time() - c.built_at
-	if age > REFRESH_S:
-		return "week"
-	if _recovered(c, showable):
-		return "changed"
-	if c.missing and not c.second_try and age > _RETRY_MISSING_S:
-		return "missing"
-	return None
-
-
-def _put(new: Covers) -> None:
-	"""Makes `new` the current set, keeping the one before for a while. Call with _lock held."""
-	global _current, _previous, _previous_until
-	if _current is not None and _current.version != new.version:
-		_previous, _previous_until = _current, time.time() + _PREVIOUS_S
-	_current = new
-
-
-def _start(why: str, showable: list[dict]) -> None:
-	"""Downloads the covers in the background, unless a download is running or must wait. Call with
-	_lock held."""
-	global _downloading
-	if _downloading or time.time() < _next_try:
-		return
-	books = _picks(showable)
-	if not books:
-		return
-	_downloading = True
-	_idle.clear()
-	threading.Thread(target=_refresh, args=(books, why == "missing"), daemon=True, name="landing-covers").start()
-
-
-def _refresh(books: list[dict], second_try: bool) -> None:
-	global _downloading, _next_try, _short_tries
-	put: Covers | None = None
-	try:
-		got = _download_all(books, second_try)
-		with _lock:
-			now = time.time()
-			current = _current
-			short = (
-				current is not None
-				and bool(current.covers)
-				and got.missing > max(2, len(books) // 10)
-				and got.missing > current.missing
-				and _short_tries < _SHORT_TRIES
-			)
-			if not got.covers:
-				# Nothing came: keep what there is, and wait before trying again.
-				_next_try = now + _RETRY_FAILED_S
-			elif short:
-				# Far fewer covers than the set it would replace: a host is having a bad moment.
-				_short_tries += 1
-				_next_try = now + _RETRY_SHORT_S
-				log.warning("landing covers: kept the last set; this download missed %d", got.missing)
-			else:
-				_short_tries = 0
-				_next_try = 0.0
-				_put(got)
-				put = got
-	except Exception:
-		log.exception("landing covers: download failed")
-		with _lock:
-			_next_try = time.time() + _RETRY_FAILED_S
-	finally:
-		with _lock:
-			_downloading = False
-		_idle.set()
-	if put is not None:
-		_draw_tour_set(put)
-
-
-def warm() -> None:
-	"""Starts the first download at server start, so the first visitor doesn't wait for it. Returns at
-	once: reading the catalog can itself take a while."""
-
-	def run() -> None:
+def _download_all(books: list[dict]) -> list[Cover]:
+	"""The covers that download, in the books' order. Those that don't come get one more try."""
+	got: dict[str, bytes] = {}
+	for _ in range(2):
+		todo = [b for b in books if b["slug"] not in got]
+		if not todo:
+			break
+		pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="landing-cover")
 		try:
-			showable = _showable()
-		except Exception:
-			log.exception("landing covers: couldn't read the catalog to warm up")
-			return
-		with _lock:
-			_start("first", showable)
-
-	threading.Thread(target=run, daemon=True, name="landing-warm").start()
-
-
-def covers(wait_s: float = _FIRST_WAIT_S) -> Covers:
-	"""The current covers. Starts a download in the background when one is due. Raises NotReady
-	when there are none yet (after waiting up to `wait_s` for a download under way), LookupError when
-	there are no books to show at all."""
-	showable = _showable()
-	if not _picks(showable):
-		raise LookupError("no covers to show")
-	with _lock:
-		current = _current
-		if current is not None and current.covers:
-			gone = _gone(current, showable)
-			if gone:
-				# Taken down: off the pictures now, from the covers already here.
-				current = _less(current, gone)
-				_put(current)
-				log.info("landing covers: took off %s", ", ".join(sorted(gone)))
-				if current.covers:
-					threading.Thread(target=_draw_tour_set, args=(current,), daemon=True, name="landing-draw").start()
-		why = _due(current, showable)
-		if why:
-			_start(why, showable)
-	if current is not None and current.covers:
-		return current
-	_idle.wait(wait_s)
-	with _lock:
-		current = _current
-	if current is None or not current.covers or _gone(current, showable):
-		raise NotReady()
-	return current
+			futures = {pool.submit(_download, b["cover_url"]): b["slug"] for b in todo}
+			for f in wait(futures, timeout=_DOWNLOAD_ALL_S).done:
+				if f.exception() is None and f.result() is not None:
+					got[futures[f]] = f.result()
+		finally:
+			# A slow cover ends by itself (_COVER_DEADLINE_S); nothing waits for it.
+			pool.shutdown(wait=False, cancel_futures=True)
+	return [Cover(b, got[b["slug"]]) for b in books if b["slug"] in got]
 
 
-def resolve(v: str | None) -> Covers:
-	"""The covers a picture URL names: the current set, or the one before while it's kept and has no
-	book taken down. Raises Stale for any other version (and NotReady, LookupError as covers())."""
-	c = covers()
-	if not v or v == c.version:
-		return c
-	with _lock:
-		prev, until = _previous, _previous_until
-	if prev is not None and prev.version == v and time.time() < until and prev.covers:
-		if not _gone(prev, _showable()):
-			return prev
-	raise Stale()
+def _less_tour(covers: list[Cover]) -> list[Cover]:
+	"""The covers less the tour's own book, unless that leaves none."""
+	return [x for x in covers if x.book["slug"] not in TOUR_BOOKS] or covers
 
 
-def leave_of(c: Covers, leave: str | None) -> str:
-	"""`leave` if it names the tour's book and that book is on the covers, else ""."""
-	if leave in TOUR_BOOKS and any(x.book["slug"] == leave for x in c.covers):
-		return leave
-	return ""
-
-
-def _without(c: Covers, leave: str) -> tuple[Cover, ...]:
-	"""The covers less the book `leave`, unless that leaves none."""
-	rest = tuple(x for x in c.covers if x.book["slug"] != leave)
-	return rest or c.covers
-
-
-def strip_order(c: Covers, leave: str, index: int) -> list[Cover]:
-	pool = _without(c, leave)
+def strip_order(covers: list[Cover], index: int) -> list[Cover]:
+	pool = _less_tour(covers)
 	return [pool[(index * STRIP_STEP + j) % len(pool)] for j in range(STRIP_COVERS)]
 
 
-def shelf_order(c: Covers, leave: str) -> list[Cover]:
-	pool = _without(c, leave)
+def shelf_order(covers: list[Cover]) -> list[Cover]:
+	pool = _less_tour(covers)
 	return [pool[j % len(pool)] for j in range(SHELF_COVERS)]
 
 
@@ -457,102 +262,148 @@ def _webp(canvas: Image.Image, quality: int) -> bytes:
 	return out.getvalue()
 
 
-def _wall(c: Covers) -> bytes:
+def _wall(covers: list[Cover]) -> bytes:
 	fit = _fitter(WALL)
 	canvas = _canvas(WALL, WALL_COLS, WALL_ROWS)
 	for i in range(WALL_COLS * WALL_ROWS):
 		row, col = divmod(i, WALL_COLS)
-		_place(canvas, WALL, col, row, fit(c.covers[(i + row * WALL_SHIFT) % len(c.covers)]))
+		_place(canvas, WALL, col, row, fit(covers[(i + row * WALL_SHIFT) % len(covers)]))
 	return _webp(canvas, _QUALITY["wall"])
 
 
-def _strip(c: Covers, leave: str, index: int) -> bytes:
+def _strip(covers: list[Cover], index: int) -> bytes:
 	fit = _fitter(STRIP)
 	canvas = _canvas(STRIP, STRIP_COVERS, 1)
-	for j, cover in enumerate(strip_order(c, leave, index)):
+	for j, cover in enumerate(strip_order(covers, index)):
 		_place(canvas, STRIP, j, 0, fit(cover))
 	# Blurred premultiplied, so the covers' edges soften into the gaps without a dark fringe.
 	canvas = canvas.convert("RGBa").filter(ImageFilter.GaussianBlur(STRIP_BLUR)).convert("RGBA")
 	return _webp(canvas, _QUALITY["strip"])
 
 
-def _shelf(c: Covers, leave: str) -> bytes:
+def _shelf(covers: list[Cover]) -> bytes:
 	fit = _fitter(SHELF)
 	canvas = _canvas(SHELF, SHELF_COVERS, 1)
-	for j, cover in enumerate(shelf_order(c, leave)):
+	for j, cover in enumerate(shelf_order(covers)):
 		_place(canvas, SHELF, j, 0, fit(cover))
 	return _webp(canvas, _QUALITY["shelf"])
 
 
-def picture_names() -> list[str]:
-	return ["wall", "shelf", *(f"strip-{i}" for i in range(STRIPS))]
+def _upload(name: str, version: str, data: bytes) -> str:
+	"""The picture's URL on ImageKit. The same name again replaces the file, so a retry is safe."""
+	for attempt in range(_UPLOAD_TRIES):
+		try:
+			url = imagekit_upload(data, f"{name}-{version}.webp", FOLDER, "image/webp")
+			# As uploaded: ImageKit would otherwise compress it a second time.
+			return f"{url}{'&' if '?' in url else '?'}tr=orig-true"
+		except (requests.RequestException, RuntimeError):
+			if attempt == _UPLOAD_TRIES - 1:
+				raise
+			time.sleep(2 ** attempt)
+	raise AssertionError("unreachable")
 
 
-def draw(c: Covers, name: str, leave: str) -> bytes:
-	"""Picture `name` ("wall", "shelf" or "strip-<0..STRIPS-1>") of the covers `c`, less the book
-	`leave` (from leave_of) on the shelf and strips. Made once and kept. KeyError for no such name."""
-	if name == "wall":
-		leave = ""
-		make = lambda: _wall(c)  # noqa: E731
-	elif name == "shelf":
-		make = lambda: _shelf(c, leave)  # noqa: E731
-	elif name.startswith("strip-") and name[6:].isdigit() and int(name[6:]) < STRIPS:
-		index = int(name[6:])
-		make = lambda: _strip(c, leave, index)  # noqa: E731
-	else:
-		raise KeyError(name)
-	key = (c.version, name, leave)
-	# One picture made at a time: each takes well under a second, and this bounds the work.
-	with _pictures_lock:
-		data = _pictures.get(key)
-		if data is None:
-			started = time.monotonic()
-			data = make()
-			log.info("landing covers: made %s (%d KB) in %.2f s", name, len(data) // 1024, time.monotonic() - started)
-			_pictures[key] = data
-			while len(_pictures) > _PICTURES_KEPT:
-				_pictures.popitem(last=False)
-		else:
-			_pictures.move_to_end(key)
-	return data
+# --- making them ---
 
 
-def _draw_tour_set(c: Covers) -> None:
-	"""Makes the pictures the landing page asks for, right after a download, so no visitor waits on them."""
+def generate() -> dict:
+	"""Makes the pictures from today's catalog, puts them on ImageKit and saves where they are. Covers
+	unchanged since last time upload nothing. The new list is saved only once every picture is up, so
+	a failure leaves the page on the last set. Raises Busy, NoImageKit, TooFewCovers, LookupError
+	(no books to show), and whatever ImageKit fails with."""
+	if not imagekit_configured():
+		raise NoImageKit()
+	if not _making.acquire(blocking=False):
+		raise Busy()
 	try:
-		for tour in TOUR_BOOKS:
-			leave = leave_of(c, tour)
-			for name in picture_names():
-				draw(c, name, leave)
-	except Exception:
-		log.exception("landing covers: drawing the tour's pictures failed")
+		books = _picks(_showable())
+		if not books:
+			raise LookupError("no covers to show")
+		covers = _download_all(books)
+		missing = len(books) - len(covers)
+		if len(covers) * 2 < len(books):
+			raise TooFewCovers(f"Only {len(covers)} of {len(books)} covers downloaded.")
+		version = _version(covers)
+		saved = get_landing_store().get()
+		changed = saved is None or saved["version"] != version
+		if changed:
+			# Drawn one at a time to keep memory down, each uploading while the next is drawn.
+			with ThreadPoolExecutor(max_workers=4, thread_name_prefix="landing-upload") as pool:
+				wall = pool.submit(_upload, "wall", version, _wall(covers))
+				shelf = pool.submit(_upload, "shelf", version, _shelf(covers))
+				strips = [pool.submit(_upload, f"strip-{i}", version, _strip(covers, i)) for i in range(STRIPS)]
+			doc = {
+				"version": version,
+				"wall": {"url": wall.result(), "cols": WALL_COLS, "rows": WALL_ROWS, **_layout(WALL)},
+				"strips": {"urls": [f.result() for f in strips], "covers": STRIP_COVERS, **_layout(STRIP)},
+				"shelf": {"url": shelf.result(), "covers": SHELF_COVERS, **_layout(SHELF)},
+				"shelf_books": [queries.card(x.book) for x in shelf_order(covers)],
+				# every book on any of the pictures
+				"slugs": [x.book["slug"] for x in covers],
+			}
+		else:
+			doc = saved
+		doc = {**doc, "generated_at": datetime.now(timezone.utc).isoformat()}
+		get_landing_store().put(doc)
+		_remember(doc)
+		log.info("landing covers: %s, %d covers, %d missing, %s", version, len(covers), missing, "new" if changed else "unchanged")
+		return {
+			"version": version, "changed": changed, "covers": len(covers), "missing": missing,
+			"generated_at": doc["generated_at"],
+		}
+	finally:
+		_making.release()
 
 
 def _layout(layout: Layout) -> dict:
 	return {"cover_width": layout.cover_width, "cover_height": layout.cover_height, "gap": layout.gap}
 
 
-def manifest(leave: str | None = None) -> dict:
-	"""What GET /bookd/landing/covers sends: each picture's path (under /bookd) and layout, and the
-	shelf's books in the order of its covers. `leave`: the tour's own book, which the strips and the
-	shelf leave out; the wall keeps it. Raises as covers()."""
-	c = covers()
-	leave_ = leave_of(c, leave)
-	v = c.version
-	also = f"&leave={leave_}" if leave_ else ""
+# --- reading them ---
+
+
+def _remember(doc: dict | None) -> None:
+	global _saved_cache
+	_saved_cache = (time.monotonic(), doc)
+
+
+def _saved() -> dict | None:
+	if _saved_cache is None or time.monotonic() - _saved_cache[0] > _SAVED_TTL_S:
+		_remember(get_landing_store().get())
+	return _saved_cache[1]
+
+
+def _takedown() -> None:
+	"""Makes the pictures again in the background, without a book that was taken down."""
+	global _takedown_after
+	if not imagekit_configured() or time.monotonic() < _takedown_after:
+		return
+	_takedown_after = time.monotonic() + _TAKEDOWN_RETRY_S
+
+	def run() -> None:
+		try:
+			generate()
+		except Busy:
+			pass
+		except Exception:
+			log.exception("landing covers: couldn't take a book off the pictures")
+
+	threading.Thread(target=run, daemon=True, name="landing-takedown").start()
+
+
+def manifest() -> dict:
+	"""What GET /bookd/landing/covers sends: each picture's URL and layout, and the shelf's books in the
+	order of its covers. LookupError before the first generate()."""
+	doc = _saved()
+	if doc is None:
+		raise LookupError("no pictures yet")
+	showable = {b["slug"] for b in _showable()}
+	if showable and not showable.issuperset(doc["slugs"]):
+		_takedown()
 	return {
-		"version": v,
-		"wall": {"url": f"/landing/wall?v={v}", "cols": WALL_COLS, "rows": WALL_ROWS, **_layout(WALL)},
-		"strips": {
-			"urls": [f"/landing/strips/{i}?v={v}{also}" for i in range(STRIPS)],
-			"covers": STRIP_COVERS,
-			**_layout(STRIP),
-		},
-		"shelf": {
-			"url": f"/landing/shelf?v={v}{also}",
-			"covers": SHELF_COVERS,
-			**_layout(SHELF),
-			# The cards as the catalog has them now: a title or an author may have been put right since.
-			"books": [queries.card_of(x.book["slug"]) or queries.card(x.book) for x in shelf_order(c, leave_)],
-		},
+		"version": doc["version"],
+		"wall": doc["wall"],
+		"strips": doc["strips"],
+		# The cards as the catalog has them now: a title or an author may have been put right since.
+		"shelf": {**doc["shelf"], "books": [queries.card_of(c["slug"]) or c for c in doc["shelf_books"]]},
 	}

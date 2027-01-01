@@ -81,9 +81,11 @@ class Tier:
 		"""Paise for one term: a month, a year at 10 months' price, or Lifetime at 60 months' price."""
 		return self.price * TERM_MONTHS.get(term, 1)  # type: ignore[call-overload]
 
-	def doc(self) -> dict:
+	def doc(self, narration: bool = True) -> dict:
+		"""`narration` False while the admins have recorded audiobooks switched off: no perk names them."""
 		d = asdict(self)
-		d["perks"] = list(self.perks)
+		d["perks"] = [_WITHOUT_NARRATION if p == _EVERY_FEATURE and not narration else p for p in self.perks]
+		d["narration"] = narration
 		d["group"] = self.group
 		d["annual_price"] = self.price_for("annual")
 		d["lifetime_price"] = self.price_for("lifetime")
@@ -91,6 +93,7 @@ class Tier:
 
 
 _EVERY_FEATURE = "Narration, read-aloud, translations and downloads"
+_WITHOUT_NARRATION = "Read-aloud, translations and downloads"
 _PREVIEW = "The first 2 chapters of every book"
 
 
@@ -169,6 +172,15 @@ def plan_of(doc: dict | None) -> tuple[TierId, bool]:
 	else:
 		tier = legacy_plan(doc.get("tier"))
 	return tier, TIERS[tier].group
+
+
+def stored_ids(tier: str) -> tuple[list[str], list[str]]:
+	"""The ids a read doc may hold for `tier`: written with plan_v 2, and from before it. For queries;
+	plan_of reads one doc."""
+	return (
+		[tier, *(k for k, v in _V2_DRAFT.items() if v == tier)],
+		[k for k, v in LEGACY_V1.items() if v == tier],
+	)
 
 
 def duo_of(doc: dict | None) -> bool:

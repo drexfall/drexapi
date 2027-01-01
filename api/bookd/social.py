@@ -12,7 +12,7 @@ from api.bookd.router import PREFIX, BookdError, _app, _me, maybe_member, member
 from api.bookd.schemas import sharing as sh
 from api.bookd.schemas import social as ss
 from api.deps import Principal
-from application.bookd import queries, sharing, social, year
+from application.bookd import admin_log, queries, sharing, social, year
 from application.bookd.service import AdultRequired, Bookd
 
 router = APIRouter(prefix=PREFIX, tags=["bookd social"])
@@ -273,7 +273,8 @@ def author_snippets(
 def features():
 	"""Switches the admins flip for everyone, signed in or not. feedEnabled false: the feed, snippets,
 	comments, reactions and follows answer 403 feed_off, and the app makes the Library home.
-	layoutToggleEnabled true shows the web app's width button; off by default."""
+	layoutToggleEnabled true shows the web app's width button; off by default. narrationEnabled true: books come with their
+	recorded audiobooks; off by default."""
 	return social.features()
 
 
@@ -501,6 +502,17 @@ def my_family(p: Principal = Depends(member), app: Bookd = Depends(_app)):
 	return sharing.family(p.sub, app.ensure(p.sub))
 
 
+@router.patch("/me/family", response_model=s.Family, responses={400: _ERR, 403: _ERR, 409: _ERR})
+def update_family(body: sh.FamilyPatch, p: Principal = Depends(member), app: Bookd = Depends(_app)):
+	"""The admin of a Duo or Family chooses how its members get books: they ask first (as it comes), add
+	them by themselves, or neither. 409 market_off while the Marketplace is off."""
+	rate_limit("family", f"sub:{p.sub}", 60, 3600)
+	try:
+		return sharing.set_member_books(p.sub, app.ensure(p.sub), body.member_books)
+	except _SOCIAL as exc:
+		raise _social_error(exc)
+
+
 @router.post("/me/family/code", response_model=s.Family, responses={403: _ERR})
 def rotate_family_code(p: Principal = Depends(member), app: Bookd = Depends(_app)):
 	"""A new invite code (the owner only); the old one stops working."""
@@ -531,12 +543,13 @@ def leave_family(p: Principal = Depends(member), app: Bookd = Depends(_app)):
 
 @router.patch("/me/family/members/{mid}", response_model=s.Family, responses={400: _ERR, 403: _ERR, 404: _ERR, 409: _ERR})
 def update_family_member(mid: str, body: sh.FamilyMemberPatch, p: Principal = Depends(member), app: Bookd = Depends(_app)):
-	"""The owner marks a member as a child, or not, and sets a child's switches. A member who
-	confirmed they're 18 or over can't be a child (409 adult)."""
+	"""The owner marks a member as a child, or not, sets a child's switches, and makes someone a
+	manager or a member. A member who confirmed they're 18 or over can't be a child (409 adult), and a
+	child can't be a manager (409 child)."""
 	rate_limit("family", f"sub:{p.sub}", 60, 3600)
 	try:
 		return sharing.update_member(
-			p.sub, app.ensure(p.sub), mid, body.child, body.feed, body.post, body.approve_adds,
+			p.sub, app.ensure(p.sub), mid, body.child, body.feed, body.post, body.approve_adds, body.role,
 		)
 	except _SOCIAL as exc:
 		raise _social_error(exc)
@@ -552,13 +565,13 @@ def remove_family_member(mid: str, p: Principal = Depends(member), app: Bookd = 
 
 @router.get("/me/family/requests", response_model=sh.AddRequests)
 def family_requests(p: Principal = Depends(member), app: Bookd = Depends(_app)):
-	"""Books the family's children asked for, waiting on the owner. Empty for anyone else."""
+	"""Books members of the group asked for, waiting on its admin or a manager. Empty for anyone else."""
 	return sharing.add_requests(p.sub, app.ensure(p.sub))
 
 
 @router.post("/me/family/requests/{rid}/approve", response_model=sh.AddRequests, responses={403: _ERR, 404: _ERR, 409: _ERR})
 def approve_family_request(rid: str, p: Principal = Depends(member), app: Bookd = Depends(_app)):
-	"""Add the book to the child's Library, using one of their books this month (409 limit_reached
+	"""Add the book to the Library of whoever asked, using one of the month's books (409 limit_reached
 	when none are left). Returns the requests still waiting."""
 	rate_limit("family", f"sub:{p.sub}", 60, 3600)
 	try:
@@ -615,13 +628,15 @@ def unshare_book(slug: str, p: Principal = Depends(member), app: Bookd = Depends
 	tags=["bookd admin"],
 	dependencies=[Depends(require_admin)],
 )
-def suspend_member(username: str):
+def suspend_member(username: str, p: Principal = Depends(require_admin)):
 	"""Stop a member posting, commenting and following, and hide their snippets and comments. It
 	lasts until an admin lifts it, through account deletion too."""
 	try:
-		return social.suspend(username, True)
+		out = social.suspend(username, True)
 	except _SOCIAL as exc:
 		raise _social_error(exc)
+	admin_log.record(p.sub, "member_suspended", "member", username, username)
+	return out
 
 
 @router.delete(
@@ -631,8 +646,10 @@ def suspend_member(username: str):
 	tags=["bookd admin"],
 	dependencies=[Depends(require_admin)],
 )
-def lift_suspension(username: str):
+def lift_suspension(username: str, p: Principal = Depends(require_admin)):
 	try:
-		return social.suspend(username, False)
+		out = social.suspend(username, False)
 	except _SOCIAL as exc:
 		raise _social_error(exc)
+	admin_log.record(p.sub, "member_lifted", "member", username, username)
+	return out

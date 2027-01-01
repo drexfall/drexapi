@@ -12,7 +12,7 @@ from api.bookd.router import PREFIX, BookdError, _app, member, rate_limit
 from api.bookd.schemas import ApiError, Ok
 from api.bookd.schemas import studio as s
 from api.deps import Principal
-from application.bookd import social, studio
+from application.bookd import admin_log, earnings, social, studio
 from application.bookd.service import Bookd
 
 _ERR = {"model": ApiError}
@@ -52,7 +52,7 @@ router = APIRouter(prefix=f"{PREFIX}/studio", tags=["bookd studio"])
 @router.get("", response_model=s.Studio)
 def dashboard(p: Principal = Depends(author)):
 	"""The author's books with their status and, once published, 30 days of readers."""
-	return studio.dashboard(p.sub)
+	return {**studio.dashboard(p.sub), "earnings": earnings.has_page(p.sub)}
 
 
 @router.get("/insights", response_model=s.StudioInsights, responses={400: _ERR, 404: _ERR})
@@ -146,7 +146,7 @@ def save_chapter(mid: str, cid: str, body: s.ChapterPatch, p: Principal = Depend
 	_writes(p)
 	fmt = [f.model_dump(exclude_none=True) if f else None for f in body.format] if body.format is not None else None
 	try:
-		return studio.save_chapter(p.sub, mid, cid, body.title, body.paragraphs, fmt)
+		return studio.save_chapter(p.sub, mid, cid, body.title, body.paragraphs, fmt, body.day)
 	except _STUDIO as exc:
 		raise _error(exc)
 
@@ -157,6 +157,16 @@ def set_chapter_paper(mid: str, cid: str, body: s.ChapterPaperIn, p: Principal =
 	_writes(p)
 	try:
 		return studio.set_chapter_paper(p.sub, mid, cid, body.paper.model_dump() if body.paper else None)
+	except _STUDIO as exc:
+		raise _error(exc)
+
+
+@router.put("/manuscripts/{mid}/chapters/{cid}/look", response_model=s.Manuscript, responses={400: _ERR, 404: _ERR, 409: _ERR})
+def set_chapter_look(mid: str, cid: str, body: s.ChapterLookIn, p: Principal = Depends(author)):
+	"""The chapter's own fonts and text colour, over the book's; null to follow the book's."""
+	_writes(p)
+	try:
+		return studio.set_chapter_look(p.sub, mid, cid, body.look.model_dump() if body.look else None)
 	except _STUDIO as exc:
 		raise _error(exc)
 
@@ -303,21 +313,25 @@ def admin_chapter(mid: str, cid: str):
 
 
 @admin_router.post("/{mid}/approve", response_model=s.AdminManuscript, responses={404: _ERR, 409: _ERR})
-def approve(mid: str):
+def approve(mid: str, p: Principal = Depends(require_admin)):
 	"""Publish it into the catalog as it is (replacing the version there). Takes effect at once."""
 	try:
-		return studio.approve(mid)
+		out = studio.approve(mid)
 	except _STUDIO as exc:
 		raise _error(exc)
+	admin_log.record(p.sub, "book_published", "book", out["slug"] or mid, out["title"])
+	return out
 
 
 @admin_router.post(
 	"/{mid}/request-changes", response_model=s.AdminManuscript, responses={400: _ERR, 404: _ERR, 409: _ERR}
 )
-def request_changes(mid: str, body: s.ReviewNoteIn):
+def request_changes(mid: str, body: s.ReviewNoteIn, p: Principal = Depends(require_admin)):
 	"""Send it back to the author with a note on what to change."""
 	try:
-		return studio.request_changes(mid, body.note)
+		out = studio.request_changes(mid, body.note)
 	except _STUDIO as exc:
 		raise _error(exc)
+	admin_log.record(p.sub, "book_returned", "manuscript", mid, out["title"])
+	return out
 

@@ -10,6 +10,7 @@ from it when an admin approves it, and stays as it was while the author edits th
                            cover_url, status, slug, live, review_note, chapters: [{id, title, words,
                            updated_at}], words, created_at, updated_at, submitted_at, reviewed_at,
                            published_at, changed_since_publish, paper (domain.bookd.paper),
+                           look (domain.bookd.look),
                            images: {url: [width, height]} for every picture uploaded to it}
   bookd_manuscript_text   {id: "<manuscript>:<chapter>", manuscript, z: zlib JSON paragraphs, or
                            {p: paragraphs, f: format} when formatted (domain.bookd.chapter_format)}
@@ -68,10 +69,12 @@ class ManuscriptStore:
 	def count_status(self, status: str | None) -> int:
 		return self._m.count({"status": status} if status else {})
 
-	def delete(self, mid: str) -> None:
+	def delete(self, mid: str, pictures: bool = True) -> None:
+		"""`pictures`: False leaves its cover and pictures, for the published copy some readers keep."""
 		self._t.delete_many({"manuscript": mid})
-		self._covers.delete_many({"manuscript": mid})
-		self._images.delete_many({"manuscript": mid})
+		if pictures:
+			self._covers.delete_many({"manuscript": mid})
+			self._images.delete_many({"manuscript": mid})
 		self._m.delete_many({"id": mid})
 
 	# --- chapter text ---
